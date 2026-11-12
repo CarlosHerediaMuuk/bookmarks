@@ -7,6 +7,7 @@ export default defineConfig({
   server: {
     proxy: {
       "/health": "http://localhost:3001",
+      "/bookmarks": "http://localhost:3001",
     },
   },
   test: {

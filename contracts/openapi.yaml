@@ -1,0 +1,333 @@
+openapi: 3.0.3
+info:
+  title: Bookmarks API
+  version: 0.4.0
+  description: >
+    One shared bookmarks list (no users or login).
+    0.3.0 adds bookmark tags (specs/bookmark-tags.md): `Bookmark.tags`,
+    optional `NewBookmark.tags`, and the `tag` filter on `GET /bookmarks`.
+    0.4.0 adds favorites (specs/favorites.md): `Bookmark.favorite` (always
+    present), `PATCH /bookmarks/{id}` to mark or unmark a favorite, and the
+    `favorite` filter on `GET /bookmarks`, which combines with `tag` using AND.
+    `POST /bookmarks` and `NewBookmark` are unchanged; new bookmarks are never
+    favorites.
+    Breaking: (a) `Bookmark.favorite` is required in contracts/types.ts, so
+    code that builds `Bookmark` objects (server mapping, test fixtures) does
+    not compile until it sets `favorite`; (b) `GET /bookmarks` now returns 400
+    with `fields.favorite` for `favorite` query values it used to ignore
+    (`favorite=false`, `TRUE`, ` true`, a repeated `favorite`,
+    `favorite[x]=true`); only `favorite=true` and an empty or absent value are
+    accepted.
+paths:
+  /health:
+    get:
+      summary: Health check
+      responses:
+        "200":
+          description: Server and database are reachable
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, db]
+                properties:
+                  status: { type: string, example: ok }
+                  db: { type: string, example: ok }
+        "503":
+          description: Database is unreachable
+  /bookmarks:
+    get:
+      summary: List bookmarks, optionally filtered by one tag and/or favorites only
+      description: >
+        Returns every bookmark, newest first (createdAt descending, ties broken
+        by id descending). No pagination. With `tag`, returns only the
+        bookmarks that have that tag, in the same order. With `favorite=true`,
+        returns only favorites, in the same order. With both, returns only
+        the bookmarks that are favorites AND have the tag. Each bookmark always
+        includes all of its tags (not just the matching one) and its
+        `favorite` state. Filters never change the order; favorites are not
+        sorted first.
+      parameters:
+        - name: tag
+          in: query
+          required: false
+          description: >
+            Return only bookmarks that have this tag. The value is trimmed;
+            if it is missing or empty after trimming, no filter is applied.
+            Matching is case-insensitive for ASCII letters (`work` matches a
+            stored `Work`); case folding of non-ASCII letters is not
+            guaranteed. Otherwise the match is exact (no prefix or substring
+            matching). A value that no bookmark has (including one that could
+            never be a valid tag, e.g. longer than 30 characters or containing
+            a comma) returns 200 with an empty list. Clients must
+            percent-encode the value (e.g. `encodeURIComponent`), because
+            `#`, `+`, `&` and spaces are valid tag characters. At most one
+            `tag` parameter is allowed.
+          schema: { type: string }
+          example: work
+        - name: favorite
+          in: query
+          required: false
+          description: >
+            `favorite=true` returns only bookmarks whose `favorite` is true.
+            Absent or empty (`favorite=`) means no favorite filter. Those are
+            the only accepted values: anything else (`false`, `1`, `TRUE`,
+            ` true`, a repeated `favorite`, `favorite[x]=true`) is a 400 with
+            `fields.favorite`, matched exactly (no trimming or case folding).
+            There is no filter for "not favorites".
+            Combines with `tag` using AND; parameter order does not matter.
+          allowEmptyValue: true
+          schema:
+            type: string
+            enum: ["true", ""]
+          example: "true"
+      responses:
+        "200":
+          description: >
+            All bookmarks, or the bookmarks matching the given filters
+            (possibly an empty list)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Bookmark" }
+        "400":
+          description: >
+            A query parameter is invalid. `tag` was given more than once or not
+            as a plain string (e.g. `?tag=a&tag=b` or `?tag[x]=a`):
+            `fields.tag` says why. `favorite` is not `true` or empty, or not a
+            single plain string: `fields.favorite` says why. If both are
+            invalid, both keys are set.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ValidationError" }
+              examples:
+                tag:
+                  value:
+                    error:
+                      message: Validation failed
+                      fields: { tag: "Filter by one tag at a time" }
+                favorite:
+                  value:
+                    error:
+                      message: Validation failed
+                      fields: { favorite: "Use favorite=true to show only favorites" }
+    post:
+      summary: Create a bookmark
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NewBookmark" }
+      responses:
+        "201":
+          description: The created bookmark
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Bookmark" }
+        "400":
+          description: >
+            Validation failed (or the body is not valid JSON). Nothing is
+            created. Every invalid field gets its own entry in `fields`, so an
+            invalid url and invalid tags produce both `fields.url` and
+            `fields.tags`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ValidationError" }
+              example:
+                error:
+                  message: Validation failed
+                  fields: { tags: "Tags can't contain commas" }
+  /bookmarks/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: >
+          A positive integer bookmark id, digits only with no leading zeros
+          (`0`, `01`, `-1`, `1.5`, `1e2` and `abc` are rejected with 400
+          `fields.id`)
+        schema: { type: integer, minimum: 1 }
+    patch:
+      summary: Mark or unmark a bookmark as a favorite
+      description: >
+        Sets the bookmark's `favorite` state to the given value. It sets, it
+        does not toggle, so the call is idempotent: marking a favorite again,
+        or unmarking a bookmark that isn't one, succeeds (200) and changes
+        nothing. Only `favorite` can be changed; `id`, `url`, `title`, `tags`
+        and `createdAt` are never modified, and the bookmark keeps its
+        position in the list. The path id and the body are validated
+        together (each invalid part gets its own entry in `fields`); the
+        404 check happens only after validation passes. Nothing is changed
+        on any error.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BookmarkUpdate" }
+            examples:
+              mark: { value: { favorite: true } }
+              unmark: { value: { favorite: false } }
+      responses:
+        "200":
+          description: The whole bookmark after the update (including all its tags)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Bookmark" }
+        "400":
+          description: >
+            Validation failed (or the body is not valid JSON). `fields.id` if
+            the id is not a positive integer. `fields.favorite` if `favorite`
+            is missing or not a JSON boolean (`"true"`, `1`, `null` and an
+            absent key are all rejected; a missing request body counts as
+            `{}`). A body that is not a JSON object, or that has properties
+            other than `favorite`, is rejected with a message in
+            `error.message` and empty `fields`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ValidationError" }
+              examples:
+                badFavorite:
+                  value:
+                    error:
+                      message: Validation failed
+                      fields: { favorite: "Favorite must be true or false" }
+                badId:
+                  value:
+                    error:
+                      message: Validation failed
+                      fields: { id: "Id must be a positive integer" }
+        "404":
+          description: >
+            No bookmark has this id (it may have been deleted); `fields` is
+            empty. Clients should treat the bookmark as gone.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ValidationError" }
+              example:
+                error:
+                  message: Bookmark not found
+                  fields: {}
+    delete:
+      summary: Delete a bookmark
+      description: >
+        Permanently deletes the bookmark, its tags and its favorite state.
+        Deleting a favorite works like deleting any other bookmark. There is
+        no undo; a new bookmark with the same url is a new bookmark and is
+        not a favorite.
+      responses:
+        "204":
+          description: The bookmark was deleted
+        "400":
+          description: The id is not a positive integer; `fields.id` says why
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ValidationError" }
+        "404":
+          description: No bookmark has this id (it may already be deleted); `fields` is empty
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ValidationError" }
+components:
+  schemas:
+    NewBookmark:
+      type: object
+      required: [url, title]
+      properties:
+        url:
+          type: string
+          description: >
+            Absolute http or https URL. Trimmed before validation and storage;
+            no other normalization. Duplicates are allowed.
+          example: https://example.com
+        title:
+          type: string
+          description: >
+            Trimmed before validation and storage. After trimming it must be
+            1-200 characters (Unicode code points).
+          example: Example
+        tags:
+          type: array
+          items: { type: string }
+          description: >
+            Optional; omitting it is the same as `[]`. Must be an array of
+            strings if present (`null`, a string, or an array containing
+            non-strings is a 400 with `fields.tags`). The server normalizes,
+            in this order: (1) trims each tag; (2) drops blank tags silently;
+            (3) merges duplicates silently, comparing case-insensitively
+            (ASCII), keeping the first spelling and the first position. Then
+            it validates the result: each tag must be at most 30 characters
+            (Unicode code points) and must not contain a comma, and there
+            must be at most 10 tags. Any failure is a 400 with `fields.tags`
+            and nothing is created. All other characters (spaces inside a
+            tag, `#`, emoji, other Unicode) are allowed and stored as sent
+            after trimming. There is no limit on the raw array length; the
+            10-tag limit applies after normalization (12 raw entries that
+            collapse to 10 tags are accepted).
+          example: ["work", "reading"]
+    Bookmark:
+      type: object
+      required: [id, url, title, createdAt, tags, favorite]
+      properties:
+        id: { type: integer, description: Auto-increment, example: 1 }
+        url: { type: string, example: https://example.com }
+        title: { type: string, example: Example }
+        tags:
+          type: array
+          items: { type: string, maxLength: 30 }
+          maxItems: 10
+          description: >
+            The bookmark's normalized tags, in the order they were sent
+            (after merging duplicates), with the spelling they were created
+            with. Always present; `[]` if the bookmark has no tags (including
+            bookmarks created before tags existed). Set only at creation.
+          example: ["work", "reading"]
+        createdAt:
+          type: string
+          format: date-time
+          description: ISO 8601 timestamp in UTC
+          example: "2026-10-27T12:00:00.000Z"
+        favorite:
+          type: boolean
+          description: >
+            Whether the bookmark is starred. Always present. `false` for new
+            bookmarks and for bookmarks created before favorites existed.
+            Changed only by `PATCH /bookmarks/{id}`. Independent of tags (a
+            tag named `favorite` has no special meaning).
+          example: false
+    BookmarkUpdate:
+      type: object
+      description: >
+        Rejecting extra keys (`additionalProperties: false`) is deliberate:
+        PATCH changes only `favorite`, and this keeps a body such as
+        `{"title": "x"}` from being a silent no-op. This differs on purpose
+        from `POST /bookmarks`, which ignores unknown keys.
+      required: [favorite]
+      additionalProperties: false
+      properties:
+        favorite:
+          type: boolean
+          description: >
+            The favorite state to set: `true` marks, `false` unmarks. Must be
+            a JSON boolean.
+          example: true
+    ValidationError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, fields]
+          properties:
+            message: { type: string, example: Validation failed }
+            fields:
+              type: object
+              description: >
+                Error message per invalid field; empty if not field-specific.
+                Keys used: `url`, `title`, `tags` (POST /bookmarks); `id`
+                (DELETE and PATCH /bookmarks/{id}); `favorite` (PATCH
+                /bookmarks/{id} body, GET /bookmarks query); `tag`
+                (GET /bookmarks query).
+                Messages are human-readable and may be shown to users as-is.
+              additionalProperties: { type: string }
+              example: { url: "URL must start with http:// or https://" }

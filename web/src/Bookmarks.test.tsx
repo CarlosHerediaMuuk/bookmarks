@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, vi } from "vitest";
-import type { Bookmark } from "../../contracts/types";
+import { SEARCH_MAX_LENGTH, type Bookmark } from "../../contracts/types";
 import { Bookmarks } from "./Bookmarks";
 
 afterEach(() => {
@@ -478,12 +478,12 @@ describe("tag filter", () => {
     render(<Bookmarks />);
     await screen.findByRole("link", { name: "A" });
 
-    const status = screen.getByRole("status");
+    const status = screen.getByRole("status", { name: "Tag filter" });
     expect(status).toBeEmptyDOMElement();
 
     fireEvent.click(tagButton("A", "work"));
 
-    expect(screen.getByRole("status")).toBe(status);
+    expect(screen.getByRole("status", { name: "Tag filter" })).toBe(status);
     expect(status).toHaveTextContent("Tag: work");
     expect(status).not.toHaveTextContent("Clear filter");
     expect(within(status).queryByRole("button")).toBeNull();
@@ -493,7 +493,7 @@ describe("tag filter", () => {
     expect(status).toHaveTextContent(/^Tag: home$/);
 
     fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
-    expect(screen.getByRole("status")).toBe(status);
+    expect(screen.getByRole("status", { name: "Tag filter" })).toBe(status);
     expect(status).toBeEmptyDOMElement();
     await waitFor(() => expect(titles()).toEqual(["C", "B", "A"]));
   });
@@ -805,8 +805,8 @@ describe("tag filter", () => {
     // Focus target is rendered even while the filtered list is still loading.
     await screen.findByText("Loading bookmarks…");
     expect(screen.getByRole("button", { name: "Clear filter" })).toHaveFocus();
-    expect(screen.getByRole("status")).toHaveTextContent("Tag: work");
-    expect(screen.getByRole("status")).not.toHaveTextContent("Clear filter");
+    expect(screen.getByRole("status", { name: "Tag filter" })).toHaveTextContent("Tag: work");
+    expect(screen.getByRole("status", { name: "Tag filter" })).not.toHaveTextContent("Clear filter");
 
     fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
 
@@ -1793,5 +1793,1412 @@ describe("favorites only view", () => {
     await waitFor(() => expect(titles()).toEqual(["Fresh", "D", "C", "B", "A"]));
     expect(getUrls(fetchMock)).toEqual(["/bookmarks"]);
     expect(toggle()).toHaveAttribute("aria-pressed", "false");
+  });
+});
+
+describe("search box and requests", () => {
+  // Spec fixture, newest first: D (favorite, Reading), C (work, reading), B (Recipes, home), A (frontend).
+  const A = bookmark(1, "React hooks guide", ["frontend"]);
+  const B = bookmark(2, "Pasta recipes", ["Recipes", "home"]);
+  const C = bookmark(3, "100% Rust", ["work", "reading"]);
+  const D = bookmark(4, "Weekend reading list", ["Reading"], { favorite: true });
+  const CPP = bookmark(5, "C++ tips");
+  const ALL = ["Weekend reading list", "100% Rust", "Pasta recipes", "React hooks guide"];
+  const lists: Record<string, Bookmark[]> = {
+    "/bookmarks": [D, C, B, A],
+    "/bookmarks?tag=work": [C],
+    "/bookmarks?favorite=true": [D],
+    "/bookmarks?search=rea": [D, C, A],
+    "/bookmarks?search=react": [A],
+    "/bookmarks?search=rust": [C],
+    "/bookmarks?search=read": [D, C],
+    "/bookmarks?search=100%25": [C],
+    "/bookmarks?search=c%2B%2B": [CPP],
+    "/bookmarks?tag=work&search=rust": [C],
+    "/bookmarks?favorite=true&search=read": [D],
+    "/bookmarks?tag=Reading&favorite=true&search=read": [D],
+    "/bookmarks?tag=work&favorite=true": [],
+    "/bookmarks?tag=work&favorite=true&search=read": [],
+  };
+
+  type Reply = () => Promise<unknown>;
+  function server({ get = {} }: { get?: Record<string, Reply> } = {}) {
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method) throw new Error(`Unexpected ${init.method} ${url}`);
+      if (get[url]) return get[url]();
+      if (lists[url]) return response(200, lists[url]);
+      throw new Error(`Unexpected GET ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  const getUrls = (fetchMock: ReturnType<typeof vi.fn>) =>
+    fetchMock.mock.calls.filter(([, init]) => !(init as RequestInit | undefined)?.method).map(([url]) => url);
+  const searchGets = (fetchMock: ReturnType<typeof vi.fn>) =>
+    getUrls(fetchMock).filter((u) => (u as string).includes("search="));
+
+  function deferred() {
+    let resolve!: (value: unknown) => void;
+    const promise = new Promise((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const searchbox = () => screen.getByRole("searchbox", { name: "Search bookmarks" }) as HTMLInputElement;
+  const clearSearchButton = () => screen.queryByRole("button", { name: "Clear search" });
+  const titles = () =>
+    within(screen.getByRole("list", { name: "Saved bookmarks" }))
+      .getAllByRole("link")
+      .map((a) => a.textContent);
+  // One change event per keystroke, with the cumulative value.
+  const type = (value: string) => fireEvent.change(searchbox(), { target: { value } });
+  const typeEach = (value: string) => {
+    for (let i = 1; i <= value.length; i++) type(value.slice(0, i));
+  };
+  const advance = (ms: number) =>
+    act(() => {
+      vi.advanceTimersByTime(ms);
+    });
+  // Lets the mocked fetch's promise chain (fetch, json, setState) settle.
+  async function flush() {
+    for (let i = 0; i < 5; i++) await act(async () => {});
+  }
+  const tagButton = (title: string, tag: string) =>
+    within(screen.getByRole("link", { name: title }).closest("li")!).getByRole("button", {
+      name: `Filter by tag ${tag}`,
+    });
+
+  // Renders and waits for the full list with real timers, then switches to fake timers.
+  async function renderList() {
+    const result = render(<Bookmarks />);
+    await screen.findByRole("link", { name: "React hooks guide" });
+    vi.useFakeTimers();
+    return result;
+  }
+
+  // Types `query` and lets its debounced request load.
+  async function searchFor(query: string) {
+    type(query);
+    advance(300);
+    await flush();
+  }
+
+  it("AC24: shows a search landmark below the Saved header and above the tag filter status (D23)", async () => {
+    server();
+    await renderList();
+
+    const landmark = screen.getByRole("search");
+    const input = within(landmark).getByRole("searchbox", { name: "Search bookmarks" });
+    expect(input).toHaveAttribute("type", "search");
+    expect(input).toHaveAttribute("placeholder", "Search titles, URLs and tags");
+    expect(input).toHaveValue("");
+    expect(clearSearchButton()).not.toBeInTheDocument();
+
+    const heading = screen.getByRole("heading", { name: "Saved" });
+    const tagStatus = screen.getByRole("status", { name: "Tag filter" });
+    expect(tagStatus).toHaveAccessibleName("Tag filter");
+    expect(heading.compareDocumentPosition(landmark) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(landmark.compareDocumentPosition(tagStatus) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(landmark.contains(tagStatus)).toBe(false);
+  });
+
+  it("AC25: the search input is shown and enabled while the first list loads", () => {
+    server({ get: { "/bookmarks": () => new Promise(() => {}) } });
+    render(<Bookmarks />);
+    expect(screen.getByText("Loading bookmarks…")).toBeInTheDocument();
+    expect(searchbox()).toBeEnabled();
+  });
+
+  it("AC25: the search input is shown and enabled after the first list fails", async () => {
+    server({ get: { "/bookmarks": () => Promise.reject(new Error("Network down")) } });
+    render(<Bookmarks />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load bookmarks: Network down");
+    expect(searchbox()).toBeEnabled();
+  });
+
+  it("AC25: the search input is shown and enabled with no bookmarks", async () => {
+    server({ get: { "/bookmarks": () => response(200, []) } });
+    render(<Bookmarks />);
+    expect(await screen.findByText("No bookmarks yet.")).toBeInTheDocument();
+    expect(searchbox()).toBeEnabled();
+  });
+
+  it("AC26: sends one search request 300 ms after the last keystroke, none while typing", async () => {
+    const fetchMock = server();
+    await renderList();
+
+    type("r");
+    advance(100);
+    type("re");
+    advance(100);
+    type("rea");
+    expect(searchGets(fetchMock)).toEqual([]);
+    advance(299);
+    expect(searchGets(fetchMock)).toEqual([]);
+    advance(1);
+    expect(searchGets(fetchMock)).toEqual(["/bookmarks?search=rea"]);
+    await flush();
+    expect(titles()).toEqual(["Weekend reading list", "100% Rust", "React hooks guide"]);
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=rea"]);
+  });
+
+  it("AC27: Enter searches at once, the pause sends nothing more, and the add form is not submitted", async () => {
+    const fetchMock = server();
+    await renderList();
+
+    typeEach("react");
+    advance(100);
+    // fireEvent returns false when the default action (a page reload) was prevented.
+    expect(fireEvent.submit(screen.getByRole("search"))).toBe(false);
+    expect(searchGets(fetchMock)).toEqual(["/bookmarks?search=react"]);
+    advance(500);
+    expect(searchGets(fetchMock)).toEqual(["/bookmarks?search=react"]);
+    await flush();
+    expect(titles()).toEqual(["React hooks guide"]);
+    expect(fetchMock.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === "POST")).toBe(false);
+  });
+
+  it("AC27, D24: Enter cancels the pause, so a failed search is not retried when it ends", async () => {
+    const fetchMock = server({ get: { "/bookmarks?search=react": () => Promise.reject(new Error("Network down")) } });
+    await renderList();
+
+    typeEach("react");
+    advance(100);
+    fireEvent.submit(screen.getByRole("search"));
+    await flush();
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load bookmarks: Network down");
+    advance(500);
+    await flush();
+
+    expect(searchGets(fetchMock)).toEqual(["/bookmarks?search=react"]);
+  });
+
+  it("AC34, AC46: Clear search empties the input, loads the list without a search and focuses the input", async () => {
+    const fetchMock = server();
+    await renderList();
+    await searchFor("react");
+    expect(titles()).toEqual(["React hooks guide"]);
+
+    const clear = clearSearchButton()!;
+    expect(clear.tagName).toBe("BUTTON");
+    expect(clear).toHaveAccessibleName("Clear search");
+    expect(clear).toHaveAttribute("type", "button");
+    clear.focus();
+    fireEvent.click(clear);
+
+    expect(searchbox()).toHaveValue("");
+    expect(clearSearchButton()).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(searchbox());
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=react", "/bookmarks"]);
+    await flush();
+    expect(titles()).toEqual(ALL);
+    advance(500);
+    expect(getUrls(fetchMock)).toHaveLength(3);
+  });
+
+  it("AC34: Clear search keeps the tag filter", async () => {
+    const fetchMock = server();
+    await renderList();
+    fireEvent.click(tagButton("100% Rust", "work"));
+    await flush();
+    await searchFor("rust");
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?tag=work", "/bookmarks?tag=work&search=rust"]);
+
+    fireEvent.click(clearSearchButton()!);
+
+    expect(getUrls(fetchMock).at(-1)).toBe("/bookmarks?tag=work");
+    expect(document.activeElement).toBe(searchbox());
+    await flush();
+    expect(titles()).toEqual(["100% Rust"]);
+    expect(screen.getByRole("status", { name: "Tag filter" })).toHaveTextContent("Tag: work");
+  });
+
+  it("AC35: Escape clears the search at once and focus stays on the input", async () => {
+    const fetchMock = server();
+    await renderList();
+    searchbox().focus();
+    await searchFor("react");
+
+    // fireEvent returns false when the browser's own Escape handling was prevented.
+    expect(fireEvent.keyDown(searchbox(), { key: "Escape" })).toBe(false);
+
+    expect(searchbox()).toHaveValue("");
+    expect(clearSearchButton()).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(searchbox());
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=react", "/bookmarks"]);
+    await flush();
+    expect(titles()).toEqual(ALL);
+    advance(500);
+    expect(getUrls(fetchMock)).toHaveLength(3);
+  });
+
+  it("AC35: Escape on an empty input sends nothing", async () => {
+    const fetchMock = server();
+    await renderList();
+    searchbox().focus();
+
+    fireEvent.keyDown(searchbox(), { key: "Escape" });
+    advance(500);
+    await flush();
+
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks"]);
+    expect(document.activeElement).toBe(searchbox());
+  });
+
+  it("AC35: Escape cancels a pending search", async () => {
+    const fetchMock = server();
+    await renderList();
+
+    type("rea");
+    fireEvent.keyDown(searchbox(), { key: "Escape" });
+    advance(500);
+
+    expect(searchbox()).toHaveValue("");
+    // The shown list is already the one without a search, so nothing is sent.
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks"]);
+  });
+
+  it("AC35: Escape during IME composition does not clear the search", async () => {
+    const fetchMock = server();
+    await renderList();
+    await searchFor("react");
+
+    fireEvent.keyDown(searchbox(), { key: "Escape", isComposing: true });
+    advance(500);
+
+    expect(searchbox()).toHaveValue("react");
+    expect(clearSearchButton()).toBeInTheDocument();
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=react"]);
+  });
+
+  it("AC36: deleting all the text loads the list without a search after the pause", async () => {
+    const fetchMock = server();
+    await renderList();
+    await searchFor("react");
+
+    type("");
+    expect(clearSearchButton()).not.toBeInTheDocument();
+    advance(299);
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=react"]);
+    advance(1);
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=react", "/bookmarks"]);
+    await flush();
+    expect(titles()).toEqual(ALL);
+  });
+
+  it("AC36: deleting all the text keeps the tag filter", async () => {
+    const fetchMock = server();
+    await renderList();
+    fireEvent.click(tagButton("100% Rust", "work"));
+    await flush();
+    await searchFor("rust");
+
+    type("");
+    advance(300);
+
+    expect(getUrls(fetchMock).at(-1)).toBe("/bookmarks?tag=work");
+    await flush();
+    expect(titles()).toEqual(["100% Rust"]);
+  });
+
+  it("AC37: typing only spaces sends no request", async () => {
+    const fetchMock = server();
+    await renderList();
+
+    typeEach("   ");
+    advance(1000);
+    fireEvent.submit(screen.getByRole("search"));
+    await flush();
+
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks"]);
+    expect(titles()).toEqual(ALL);
+  });
+
+  it("AC38: a trailing space sends no new request and the results stay", async () => {
+    const fetchMock = server();
+    await renderList();
+    await searchFor("react");
+
+    type("react ");
+    advance(1000);
+    fireEvent.submit(screen.getByRole("search"));
+    await flush();
+
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=react"]);
+    expect(titles()).toEqual(["React hooks guide"]);
+    expect(searchbox()).toHaveValue("react ");
+  });
+
+  it("D12: typing back to the shown query sends nothing", async () => {
+    const fetchMock = server();
+    await renderList();
+    await searchFor("react");
+
+    type("reac");
+    advance(100);
+    type("react");
+    advance(1000);
+
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=react"]);
+  });
+
+  it("AC39: only the latest search's results are shown when an older response arrives last", async () => {
+    const rea = deferred();
+    const react = deferred();
+    server({ get: { "/bookmarks?search=rea": () => rea.promise, "/bookmarks?search=react": () => react.promise } });
+    await renderList();
+
+    typeEach("rea");
+    advance(300);
+    type("reac");
+    type("react");
+    fireEvent.submit(screen.getByRole("search"));
+
+    react.resolve({ ok: true, status: 200, json: () => Promise.resolve([A]) });
+    await flush();
+    expect(titles()).toEqual(["React hooks guide"]);
+
+    rea.resolve({ ok: true, status: 200, json: () => Promise.resolve([D, C, A]) });
+    await flush();
+    expect(titles()).toEqual(["React hooks guide"]);
+  });
+
+  it("AC39, D24: a stale failed response does not mark the latest search as failed", async () => {
+    const rea = deferred();
+    const fetchMock = server({ get: { "/bookmarks?search=rea": () => rea.promise } });
+    await renderList();
+
+    typeEach("rea");
+    advance(300);
+    type("reac");
+    type("react");
+    fireEvent.submit(screen.getByRole("search"));
+    await flush();
+    expect(titles()).toEqual(["React hooks guide"]);
+
+    rea.resolve({ ok: false, status: 500, json: () => Promise.resolve({}) });
+    await flush();
+    expect(titles()).toEqual(["React hooks guide"]);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    type("react ");
+    advance(300);
+    await flush();
+    expect(searchGets(fetchMock)).toEqual(["/bookmarks?search=rea", "/bookmarks?search=react"]);
+  });
+
+  it("AC40: the input's maxLength is SEARCH_MAX_LENGTH", async () => {
+    server();
+    await renderList();
+    expect(searchbox().maxLength).toBe(SEARCH_MAX_LENGTH);
+  });
+
+  it("AC41: percent-encodes the search in the request", async () => {
+    const fetchMock = server({ get: { "/bookmarks": () => response(200, [CPP, D, C, B, A]) } });
+    await renderList();
+
+    await searchFor("100%");
+    expect(getUrls(fetchMock).at(-1)).toBe("/bookmarks?search=100%25");
+    expect(titles()).toEqual(["100% Rust"]);
+
+    type("c++");
+    fireEvent.submit(screen.getByRole("search"));
+    expect(getUrls(fetchMock).at(-1)).toBe("/bookmarks?search=c%2B%2B");
+    await flush();
+    expect(titles()).toEqual(["C++ tips"]);
+  });
+
+  it("AC41, AC58: search goes last after tag and favorite; without a search the URLs are unchanged", async () => {
+    const fetchMock = server();
+    await renderList();
+
+    fireEvent.click(tagButton("100% Rust", "work"));
+    await flush();
+    await searchFor("rust");
+    fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
+    await flush();
+    await searchFor("");
+    fireEvent.click(screen.getByRole("button", { name: "Favorites only" }));
+    await flush();
+    await searchFor("read");
+    fireEvent.click(tagButton("Weekend reading list", "Reading"));
+    await flush();
+
+    expect(getUrls(fetchMock)).toEqual([
+      "/bookmarks",
+      "/bookmarks?tag=work",
+      "/bookmarks?tag=work&search=rust",
+      "/bookmarks?search=rust",
+      "/bookmarks",
+      "/bookmarks?favorite=true",
+      "/bookmarks?favorite=true&search=read",
+      "/bookmarks?tag=Reading&favorite=true&search=read",
+    ]);
+  });
+
+  it("AC41: tag, Favorites only and a search together use the exact URL", async () => {
+    const fetchMock = server();
+    await renderList();
+
+    fireEvent.click(tagButton("100% Rust", "work"));
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Favorites only" }));
+    await flush();
+    await searchFor("read");
+
+    expect(getUrls(fetchMock)).toEqual([
+      "/bookmarks",
+      "/bookmarks?tag=work",
+      "/bookmarks?tag=work&favorite=true",
+      "/bookmarks?tag=work&favorite=true&search=read",
+    ]);
+  });
+
+  it("D25: a filter change while the pause is pending cancels it and uses the current trimmed input", async () => {
+    const fetchMock = server();
+    await renderList();
+
+    type("  read ");
+    advance(100);
+    fireEvent.click(screen.getByRole("button", { name: "Favorites only" }));
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?favorite=true&search=read"]);
+    advance(1000);
+    await flush();
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?favorite=true&search=read"]);
+    expect(titles()).toEqual(["Weekend reading list"]);
+    expect(searchbox()).toHaveValue("  read ");
+  });
+
+  it("D25: the cancelled pause does not retry a failed filter request when it ends", async () => {
+    const fetchMock = server({
+      get: { "/bookmarks?favorite=true&search=read": () => Promise.reject(new Error("Network down")) },
+    });
+    await renderList();
+
+    type("  read ");
+    advance(100);
+    fireEvent.click(screen.getByRole("button", { name: "Favorites only" }));
+    await flush();
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load bookmarks: Network down");
+    advance(1000);
+    await flush();
+
+    expect(getUrls(fetchMock).filter((u) => u === "/bookmarks?favorite=true&search=read")).toHaveLength(1);
+  });
+
+  it("D24: after a failed search, the same trimmed query is requested again", async () => {
+    let fail = true;
+    const fetchMock = server({
+      get: {
+        "/bookmarks?search=react": () => (fail ? Promise.reject(new Error("Network down")) : response(200, [A])),
+      },
+    });
+    await renderList();
+    await searchFor("react");
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load bookmarks: Network down");
+
+    fail = false;
+    type("react ");
+    advance(300);
+    await flush();
+
+    expect(searchGets(fetchMock)).toEqual(["/bookmarks?search=react", "/bookmarks?search=react"]);
+    expect(titles()).toEqual(["React hooks guide"]);
+  });
+
+  it("AC42: a fresh mount starts with an empty search and requests the full list", async () => {
+    const fetchMock = server();
+    const { unmount } = await renderList();
+    await searchFor("react");
+    type("reac");
+    unmount();
+    // The pending debounce was cleared on unmount.
+    advance(1000);
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=react"]);
+
+    fetchMock.mockClear();
+    render(<Bookmarks />);
+    await flush();
+
+    expect(searchbox()).toHaveValue("");
+    expect(clearSearchButton()).not.toBeInTheDocument();
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks"]);
+    expect(titles()).toEqual(ALL);
+  });
+
+  describe("AC43: keyboard order", () => {
+    const tabbables = () =>
+      Array.from(
+        document.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+    // The tabbable elements after "Favorites only", up to and including the first one in the list.
+    const afterFavoritesOnly = () => {
+      const all = tabbables();
+      const start = all.indexOf(screen.getByRole("button", { name: "Favorites only" }));
+      const list = screen.getByRole("list", { name: "Saved bookmarks" });
+      const end = all.findIndex((el) => list.contains(el));
+      return all.slice(start + 1, end + 1);
+    };
+    const firstInList = () => within(screen.getByRole("list", { name: "Saved bookmarks" })).getAllByRole("link")[0];
+    const expectNoPositiveTabIndex = () =>
+      expect(Array.from(document.querySelectorAll<HTMLElement>("*")).filter((el) => el.tabIndex > 0)).toEqual([]);
+
+    it("with no search and no tag: the input, then the list", async () => {
+      server();
+      await renderList();
+      expect(afterFavoritesOnly()).toEqual([searchbox(), firstInList()]);
+      expectNoPositiveTabIndex();
+    });
+
+    it("with a search: the input, Clear search, then the list", async () => {
+      server();
+      await renderList();
+      await searchFor("react");
+      expect(afterFavoritesOnly()).toEqual([searchbox(), clearSearchButton(), firstInList()]);
+      expectNoPositiveTabIndex();
+    });
+
+    it("with a tag: the input, Clear filter, then the list", async () => {
+      server();
+      await renderList();
+      fireEvent.click(tagButton("100% Rust", "work"));
+      await flush();
+      expect(afterFavoritesOnly()).toEqual([
+        searchbox(),
+        screen.getByRole("button", { name: "Clear filter" }),
+        firstInList(),
+      ]);
+      expectNoPositiveTabIndex();
+    });
+
+    it("with a search and a tag: the input, Clear search, Clear filter, then the list", async () => {
+      server();
+      await renderList();
+      fireEvent.click(tagButton("100% Rust", "work"));
+      await flush();
+      await searchFor("rust");
+      expect(afterFavoritesOnly()).toEqual([
+        searchbox(),
+        clearSearchButton(),
+        screen.getByRole("button", { name: "Clear filter" }),
+        firstInList(),
+      ]);
+      expectNoPositiveTabIndex();
+    });
+  });
+});
+
+describe("search results states", () => {
+  // Spec fixture, newest first: D (favorite, Reading), C (work, reading), B (Recipes, home), A (frontend).
+  const A = bookmark(1, "React hooks guide", ["frontend"]);
+  const B = bookmark(2, "Pasta recipes", ["Recipes", "home"]);
+  const C = bookmark(3, "100% Rust", ["work", "reading"]);
+  const D = bookmark(4, "Weekend reading list", ["Reading"], { favorite: true });
+  const lists: Record<string, Bookmark[]> = {
+    "/bookmarks": [D, C, B, A],
+    "/bookmarks?search=react": [A],
+    "/bookmarks?search=read": [D, C],
+    "/bookmarks?search=zzz": [],
+    "/bookmarks?search=rust": [C],
+    "/bookmarks?tag=work": [C],
+    "/bookmarks?tag=work&favorite=true": [],
+    "/bookmarks?tag=work&favorite=true&search=zzz": [],
+  };
+  const OTHER_EMPTY_TEXTS = [
+    "No bookmarks yet.",
+    "No bookmarks tagged “work”.",
+    "No favorite bookmarks yet.",
+    "No favorite bookmarks tagged “work”.",
+  ];
+
+  type Reply = () => Promise<unknown>;
+  function server({ get = {} }: { get?: Record<string, Reply> } = {}) {
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method) throw new Error(`Unexpected ${init.method} ${url}`);
+      if (get[url]) return get[url]();
+      if (lists[url]) return response(200, lists[url]);
+      throw new Error(`Unexpected GET ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+  const searchGets = (fetchMock: ReturnType<typeof vi.fn>) =>
+    fetchMock.mock.calls.map(([url]) => url as string).filter((u) => u.includes("search="));
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const searchbox = () => screen.getByRole("searchbox", { name: "Search bookmarks" }) as HTMLInputElement;
+  const clearSearchButton = () => screen.queryByRole("button", { name: "Clear search" });
+  const resultStatus = () => screen.getByRole("status", { name: "Search results" });
+  const count = () => document.querySelector(".count")?.textContent;
+  const titles = () =>
+    within(screen.getByRole("list", { name: "Saved bookmarks" }))
+      .getAllByRole("link")
+      .map((a) => a.textContent);
+  const type = (value: string) => fireEvent.change(searchbox(), { target: { value } });
+  const advance = (ms: number) =>
+    act(() => {
+      vi.advanceTimersByTime(ms);
+    });
+  async function flush() {
+    for (let i = 0; i < 5; i++) await act(async () => {});
+  }
+
+  // Renders and waits for the first list with real timers, focuses the search input, then switches to
+  // fake timers.
+  async function renderList(firstTitle: string | null = "React hooks guide") {
+    render(<Bookmarks />);
+    if (firstTitle === null) await screen.findByText("No bookmarks yet.");
+    else await screen.findByRole("link", { name: firstTitle });
+    searchbox().focus();
+    vi.useFakeTimers();
+  }
+
+  async function searchFor(query: string) {
+    type(query);
+    advance(300);
+    await flush();
+  }
+
+  it("AC28: `react` shows only A, count 1, and the singular result status", async () => {
+    server();
+    await renderList();
+    await searchFor("react");
+
+    expect(titles()).toEqual(["React hooks guide"]);
+    expect(count()).toBe("1");
+    expect(resultStatus()).toHaveTextContent(/^1 result for “react”$/);
+  });
+
+  it("AC28: `read` shows D then C, count 2, and the plural result status", async () => {
+    server();
+    await renderList();
+    await searchFor("read");
+
+    expect(titles()).toEqual(["Weekend reading list", "100% Rust"]);
+    expect(count()).toBe("2");
+    expect(resultStatus()).toHaveTextContent(/^2 results for “read”$/);
+  });
+
+  it("AC29: while the search loads, shows the loading text, keeps the input value and focus, and the status is empty", async () => {
+    server({ get: { "/bookmarks?search=react": () => new Promise(() => {}) } });
+    await renderList();
+    await searchFor("react");
+
+    expect(screen.getByText("Loading bookmarks…")).toBeInTheDocument();
+    expect(searchbox()).toHaveValue("react");
+    expect(searchbox()).toHaveFocus();
+    expect(resultStatus()).toBeInTheDocument();
+    expect(resultStatus()).toBeEmptyDOMElement();
+  });
+
+  it("AC29: a new search clears the previous result status while it loads", async () => {
+    server({ get: { "/bookmarks?search=rust": () => new Promise(() => {}) } });
+    await renderList();
+    await searchFor("react");
+    const region = resultStatus();
+    expect(region).toHaveTextContent(/^1 result for “react”$/);
+
+    type("rust");
+    advance(300);
+    await flush();
+
+    expect(resultStatus()).toBe(region);
+    expect(region).toBeEmptyDOMElement();
+    expect(screen.getByText("Loading bookmarks…")).toBeInTheDocument();
+  });
+
+  it("AC39: the status and empty state describe the loaded search, not text still being typed", async () => {
+    const fetchMock = server();
+    await renderList();
+    await searchFor("zzz");
+    expect(resultStatus()).toHaveTextContent(/^No results for “zzz”$/);
+
+    type("abc");
+    advance(299);
+    await flush();
+
+    expect(searchGets(fetchMock)).toEqual(["/bookmarks?search=zzz"]);
+    expect(resultStatus()).toHaveTextContent(/^No results for “zzz”$/);
+    expect(screen.getByText("No bookmarks match “zzz”.")).toBeInTheDocument();
+    expect(screen.queryByText(/abc/)).not.toBeInTheDocument();
+  });
+
+  describe("AC30: a failed search", () => {
+    function expectFailedState(message: string) {
+      expect(screen.getByRole("alert").textContent).toMatch(/^Could not load bookmarks: /);
+      expect(screen.getByRole("alert")).toHaveTextContent(message);
+      expect(searchbox()).toHaveValue("react");
+      expect(searchbox()).toHaveFocus();
+      expect(clearSearchButton()).toBeInTheDocument();
+      expect(resultStatus()).toBeEmptyDOMElement();
+    }
+
+    it("on a 500: shows the alert and keeps the input; editing the query retries and shows the result", async () => {
+      const fetchMock = server({ get: { "/bookmarks?search=react": () => response(500, {}) } });
+      await renderList();
+      await searchFor("react");
+      expectFailedState("Request failed (500)");
+
+      await searchFor("rust");
+
+      expect(searchGets(fetchMock)).toEqual(["/bookmarks?search=react", "/bookmarks?search=rust"]);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(titles()).toEqual(["100% Rust"]);
+      expect(resultStatus()).toHaveTextContent("1 result for “rust”");
+    });
+
+    it("on a network error: shows the alert; clicking Clear search retries and shows the full list", async () => {
+      const fetchMock = server({ get: { "/bookmarks?search=react": () => Promise.reject(new Error("Network down")) } });
+      await renderList();
+      await searchFor("react");
+      expectFailedState("Network down");
+
+      fireEvent.click(clearSearchButton()!);
+      await flush();
+
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+        "/bookmarks",
+        "/bookmarks?search=react",
+        "/bookmarks",
+      ]);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(titles()).toEqual(["Weekend reading list", "100% Rust", "Pasta recipes", "React hooks guide"]);
+      expect(resultStatus()).toBeEmptyDOMElement();
+      expect(searchbox()).toHaveFocus();
+    });
+
+    it("D24: after a failed `react`, adding and removing a character resends `react` after 300 ms", async () => {
+      let fail = true;
+      const fetchMock = server({
+        get: { "/bookmarks?search=react": () => (fail ? response(500, {}) : response(200, [A])) },
+      });
+      await renderList();
+      await searchFor("react");
+      expectFailedState("Request failed (500)");
+
+      fail = false;
+      type("reacts");
+      advance(100);
+      type("react");
+      advance(299);
+      expect(searchGets(fetchMock)).toEqual(["/bookmarks?search=react"]);
+      advance(1);
+      expect(searchGets(fetchMock)).toEqual(["/bookmarks?search=react", "/bookmarks?search=react"]);
+      await flush();
+
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(titles()).toEqual(["React hooks guide"]);
+      expect(resultStatus()).toHaveTextContent("1 result for “react”");
+    });
+
+    it("D24: after a failed `react`, Enter with the same text resends it at once", async () => {
+      let fail = true;
+      const fetchMock = server({
+        get: { "/bookmarks?search=react": () => (fail ? response(500, {}) : response(200, [A])) },
+      });
+      await renderList();
+      await searchFor("react");
+      expectFailedState("Request failed (500)");
+
+      fail = false;
+      fireEvent.submit(screen.getByRole("search"));
+      expect(searchGets(fetchMock)).toEqual(["/bookmarks?search=react", "/bookmarks?search=react"]);
+      await flush();
+
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(titles()).toEqual(["React hooks guide"]);
+      expect(searchbox()).toHaveFocus();
+    });
+  });
+
+  it("AC31: no match shows the search empty state, the no-results status and no count", async () => {
+    server();
+    await renderList();
+    await searchFor("zzz");
+
+    expect(screen.getByText("No bookmarks match “zzz”.")).toBeInTheDocument();
+    expect(screen.getByText("Try a different search, or clear it.")).toHaveClass("muted");
+    expect(resultStatus()).toHaveTextContent(/^No results for “zzz”$/);
+    expect(count()).toBeUndefined();
+    expect(screen.queryByRole("list", { name: "Saved bookmarks" })).not.toBeInTheDocument();
+  });
+
+  it("AC32: with no bookmarks at all, a search shows the search empty state, not “No bookmarks yet.”", async () => {
+    server({ get: { "/bookmarks": () => response(200, []) } });
+    await renderList(null);
+    await searchFor("zzz");
+
+    expect(screen.getByText("No bookmarks match “zzz”.")).toBeInTheDocument();
+    expect(screen.queryByText("No bookmarks yet.")).not.toBeInTheDocument();
+    expect(document.querySelectorAll(".empty")).toHaveLength(1);
+  });
+
+  it("AC33: with tag `work` and Favorites only on, an empty search shows only the search empty state", async () => {
+    server();
+    await renderList();
+    fireEvent.click(
+      within(screen.getByRole("link", { name: "100% Rust" }).closest("li")!).getByRole("button", {
+        name: "Filter by tag work",
+      }),
+    );
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Favorites only" }));
+    await flush();
+    expect(screen.getByText("No favorite bookmarks tagged “work”.")).toBeInTheDocument();
+
+    searchbox().focus();
+    await searchFor("zzz");
+
+    expect(screen.getByText("No bookmarks match “zzz”.")).toBeInTheDocument();
+    for (const text of OTHER_EMPTY_TEXTS) expect(screen.queryByText(text)).not.toBeInTheDocument();
+    expect(document.querySelectorAll(".empty")).toHaveLength(1);
+    expect(screen.getByRole("status", { name: "Tag filter" })).toHaveTextContent("Tag: work");
+    expect(screen.getByRole("button", { name: "Clear filter" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Favorites only" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("AC44: two named status regions; Search results is mounted empty before any search and excludes Clear search", async () => {
+    server();
+    await renderList();
+
+    const statuses = screen.getAllByRole("status");
+    expect(statuses).toHaveLength(2);
+    const region = resultStatus();
+    const tagRegion = screen.getByRole("status", { name: "Tag filter" });
+    expect(statuses).toEqual(expect.arrayContaining([region, tagRegion]));
+    expect(region).not.toBe(tagRegion);
+    expect(region).toBeEmptyDOMElement();
+
+    await searchFor("react");
+
+    expect(resultStatus()).toBe(region);
+    expect(region).toHaveTextContent("1 result for “react”");
+    expect(clearSearchButton()).toBeInTheDocument();
+    expect(region.contains(clearSearchButton())).toBe(false);
+    expect(within(region).queryByRole("button")).toBeNull();
+    expect(screen.getAllByRole("status")).toHaveLength(2);
+  });
+
+  describe("AC45: focus stays in the search input", () => {
+    it("after results load", async () => {
+      server();
+      await renderList();
+      await searchFor("react");
+      expect(titles()).toEqual(["React hooks guide"]);
+      expect(document.activeElement).toBe(searchbox());
+    });
+
+    it("after the search fails", async () => {
+      server({ get: { "/bookmarks?search=react": () => response(500, {}) } });
+      await renderList();
+      await searchFor("react");
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+      expect(document.activeElement).toBe(searchbox());
+    });
+
+    it("after an empty result", async () => {
+      server();
+      await renderList();
+      await searchFor("zzz");
+      expect(screen.getByText("No bookmarks match “zzz”.")).toBeInTheDocument();
+      expect(document.activeElement).toBe(searchbox());
+    });
+  });
+});
+
+describe("search with the other filters and changes while searching", () => {
+  // Spec fixture, newest first: D (favorite, Reading), C (work, reading), B (Recipes, home), A (frontend).
+  // Fixture URLs are https://example.com/<id>; no URL in these tests contains `read` (N4).
+  const A = bookmark(1, "React hooks guide", ["frontend"]);
+  const B = bookmark(2, "Pasta recipes", ["Recipes", "home"]);
+  const C = bookmark(3, "100% Rust", ["work", "reading"]);
+  const D = bookmark(4, "Weekend reading list", ["Reading"], { favorite: true });
+  const ALL = ["Weekend reading list", "100% Rust", "Pasta recipes", "React hooks guide"];
+  // Created while searching: "Reading tips" matches `read` by title only, "Tax forms" doesn't match at all.
+  const TIPS_URL = "https://example.com/tips";
+  const TAX_URL = "https://example.com/tax";
+  const tips = (tags: string[] = []) => bookmark(9, "Reading tips", tags, { url: TIPS_URL });
+  const tax = (tags: string[] = []) => bookmark(9, "Tax forms", tags, { url: TAX_URL });
+  const lists: Record<string, Bookmark[]> = {
+    "/bookmarks": [D, C, B, A],
+    "/bookmarks?tag=work": [C],
+    "/bookmarks?search=read": [D, C],
+    "/bookmarks?search=rust": [C],
+    "/bookmarks?tag=work&search=read": [C],
+    "/bookmarks?tag=work&search=rust": [C],
+    "/bookmarks?favorite=true&search=read": [D],
+    "/bookmarks?tag=work&favorite=true&search=read": [],
+  };
+
+  type Reply = () => Promise<unknown>;
+  // GET replies come from `get` (per URL) or the fixture lists; POST, PATCH and DELETE from their handlers.
+  function server({
+    get = {},
+    post,
+    patch,
+    del,
+  }: { get?: Record<string, Reply>; post?: Reply; patch?: Reply; del?: Reply } = {}) {
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      const method = init?.method;
+      if (method === "POST" && post) return post();
+      if (method === "PATCH" && patch) return patch();
+      if (method === "DELETE" && del) return del();
+      if (method) throw new Error(`Unexpected ${method} ${url}`);
+      if (get[url]) return get[url]();
+      if (lists[url]) return response(200, lists[url]);
+      throw new Error(`Unexpected GET ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+  // Replies with each list in turn, repeating the last one.
+  const inTurn = (...replies: Bookmark[][]): Reply => {
+    let call = 0;
+    return () => response(200, replies[Math.min(call++, replies.length - 1)]);
+  };
+
+  const getUrls = (fetchMock: ReturnType<typeof vi.fn>) =>
+    fetchMock.mock.calls.filter(([, init]) => !(init as RequestInit | undefined)?.method).map(([url]) => url);
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const searchbox = () => screen.getByRole("searchbox", { name: "Search bookmarks" }) as HTMLInputElement;
+  const clearSearchButton = () => screen.queryByRole("button", { name: "Clear search" });
+  const resultStatus = () => screen.getByRole("status", { name: "Search results" });
+  const tagStatus = () => screen.getByRole("status", { name: "Tag filter" });
+  const favoritesOnly = () => screen.getByRole("button", { name: "Favorites only" });
+  const titles = () =>
+    within(screen.getByRole("list", { name: "Saved bookmarks" }))
+      .getAllByRole("link")
+      .map((a) => a.textContent);
+  const tagButton = (title: string, tag: string) =>
+    within(screen.getByRole("link", { name: title }).closest("li")!).getByRole("button", {
+      name: `Filter by tag ${tag}`,
+    });
+  const type = (value: string) => fireEvent.change(searchbox(), { target: { value } });
+  const advance = (ms: number) =>
+    act(() => {
+      vi.advanceTimersByTime(ms);
+    });
+  // Lets the mocked fetch chains (POST, json, then a possible refetch) settle.
+  async function flush() {
+    for (let i = 0; i < 10; i++) await act(async () => {});
+  }
+
+  // Renders and waits for the full list with real timers, then switches to fake timers.
+  async function renderList() {
+    render(<Bookmarks />);
+    await screen.findByRole("link", { name: "React hooks guide" });
+    vi.useFakeTimers();
+  }
+
+  async function searchFor(query: string) {
+    type(query);
+    advance(300);
+    await flush();
+  }
+
+  async function create(url: string, title: string, tags?: string) {
+    fillAndSubmit(url, title, tags);
+    await flush();
+  }
+
+  it("AC47: clicking a tag while searching keeps the search and requests both", async () => {
+    const fetchMock = server();
+    await renderList();
+    await searchFor("read");
+    expect(titles()).toEqual(["Weekend reading list", "100% Rust"]);
+
+    fireEvent.click(tagButton("100% Rust", "work"));
+    await flush();
+
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=read", "/bookmarks?tag=work&search=read"]);
+    expect(titles()).toEqual(["100% Rust"]);
+    expect(searchbox()).toHaveValue("read");
+    expect(clearSearchButton()).toBeInTheDocument();
+    expect(tagStatus()).toHaveTextContent("Tag: work");
+    expect(resultStatus()).toHaveTextContent("1 result for “read”");
+    expect(screen.getByRole("button", { name: "Clear filter" })).toHaveFocus();
+  });
+
+  it("AC48: Clear filter keeps the search and drops only the tag", async () => {
+    const fetchMock = server();
+    await renderList();
+    await searchFor("read");
+    fireEvent.click(tagButton("100% Rust", "work"));
+    await flush();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
+    await flush();
+
+    expect(getUrls(fetchMock).at(-1)).toBe("/bookmarks?search=read");
+    expect(getUrls(fetchMock)).toHaveLength(4);
+    expect(titles()).toEqual(["Weekend reading list", "100% Rust"]);
+    expect(searchbox()).toHaveValue("read");
+    expect(tagStatus()).toBeEmptyDOMElement();
+  });
+
+  it("AC49: Favorites only keeps the search, turning on and off", async () => {
+    const fetchMock = server();
+    await renderList();
+    await searchFor("read");
+
+    fireEvent.click(favoritesOnly());
+    await flush();
+
+    expect(getUrls(fetchMock).at(-1)).toBe("/bookmarks?favorite=true&search=read");
+    expect(titles()).toEqual(["Weekend reading list"]);
+    expect(searchbox()).toHaveValue("read");
+    expect(favoritesOnly()).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(favoritesOnly());
+    await flush();
+
+    expect(getUrls(fetchMock)).toEqual([
+      "/bookmarks",
+      "/bookmarks?search=read",
+      "/bookmarks?favorite=true&search=read",
+      "/bookmarks?search=read",
+    ]);
+    expect(titles()).toEqual(["Weekend reading list", "100% Rust"]);
+    expect(searchbox()).toHaveValue("read");
+    expect(favoritesOnly()).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("AC50: searching with a tag active sends both", async () => {
+    const fetchMock = server();
+    await renderList();
+    fireEvent.click(tagButton("100% Rust", "work"));
+    await flush();
+
+    await searchFor("rust");
+
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?tag=work", "/bookmarks?tag=work&search=rust"]);
+    expect(titles()).toEqual(["100% Rust"]);
+    expect(tagStatus()).toHaveTextContent("Tag: work");
+  });
+
+  it("AC51: Clear search keeps the tag and shows every bookmark with it", async () => {
+    // A second `work` bookmark that doesn't match `read`, to show the tag list is no longer searched.
+    const W = bookmark(5, "Weekly plan", ["work"]);
+    const fetchMock = server({ get: { "/bookmarks?tag=work": () => response(200, [W, C]) } });
+    await renderList();
+    await searchFor("read");
+    fireEvent.click(tagButton("100% Rust", "work"));
+    await flush();
+    expect(titles()).toEqual(["100% Rust"]);
+
+    fireEvent.click(clearSearchButton()!);
+    await flush();
+
+    expect(getUrls(fetchMock)).toEqual([
+      "/bookmarks",
+      "/bookmarks?search=read",
+      "/bookmarks?tag=work&search=read",
+      "/bookmarks?tag=work",
+    ]);
+    expect(titles()).toEqual(["Weekly plan", "100% Rust"]);
+    expect(tagStatus()).toHaveTextContent("Tag: work");
+    expect(searchbox()).toHaveValue("");
+    expect(resultStatus()).toBeEmptyDOMElement();
+  });
+
+  it("AC52: starring while searching updates the row in place, keeps the search and sends no GET", async () => {
+    const fetchMock = server({ patch: () => response(200, { ...C, favorite: true }) });
+    await renderList();
+    await searchFor("read");
+
+    fireEvent.click(screen.getByRole("button", { name: "Favorite 100% Rust" }));
+    await flush();
+
+    expect(titles()).toEqual(["Weekend reading list", "100% Rust"]);
+    expect(screen.getByRole("button", { name: "Favorite 100% Rust" })).toHaveAttribute("aria-pressed", "true");
+    expect(searchbox()).toHaveValue("read");
+    expect(resultStatus()).toHaveTextContent("2 results for “read”");
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=read"]);
+  });
+
+  it("AC52: unmarking while searching with Favorites only on removes it (favorites AC31) and keeps the search", async () => {
+    const fetchMock = server({ patch: () => response(200, { ...D, favorite: false }) });
+    await renderList();
+    await searchFor("read");
+    fireEvent.click(favoritesOnly());
+    await flush();
+    expect(titles()).toEqual(["Weekend reading list"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Favorite Weekend reading list" }));
+    await flush();
+
+    expect(screen.queryByRole("list", { name: "Saved bookmarks" })).not.toBeInTheDocument();
+    expect(screen.getByText("No bookmarks match “read”.")).toBeInTheDocument();
+    expect(searchbox()).toHaveValue("read");
+    expect(favoritesOnly()).toHaveAttribute("aria-pressed", "true");
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=read", "/bookmarks?favorite=true&search=read"]);
+  });
+
+  it("AC53: deleting the only match shows the search empty state and keeps the search (D14)", async () => {
+    const fetchMock = server({
+      get: { "/bookmarks?search=read": () => response(200, [C]) },
+      del: () => response(204, undefined),
+    });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    await renderList();
+    await searchFor("read");
+    expect(titles()).toEqual(["100% Rust"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete 100% Rust" }));
+    await flush();
+
+    expect(screen.getByText("No bookmarks match “read”.")).toBeInTheDocument();
+    expect(screen.queryByText("No bookmarks yet.")).not.toBeInTheDocument();
+    expect(searchbox()).toHaveValue("read");
+    expect(clearSearchButton()).toBeInTheDocument();
+    expect(resultStatus()).toHaveTextContent("No results for “read”");
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=read"]);
+  });
+
+  it("AC54: a new bookmark matching the search goes to the top and the search stays, without a refetch", async () => {
+    const fetchMock = server({ post: () => response(201, tips()) });
+    await renderList();
+    await searchFor("read");
+
+    await create(TIPS_URL, "Reading tips");
+
+    expect(titles()).toEqual(["Reading tips", "Weekend reading list", "100% Rust"]);
+    expect(searchbox()).toHaveValue("read");
+    expect(clearSearchButton()).toBeInTheDocument();
+    expect(resultStatus()).toHaveTextContent("3 results for “read”");
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=read"]);
+    expect(screen.getByLabelText("Title")).toHaveValue("");
+  });
+
+  it("AC55: a new bookmark not matching the search clears it and reloads the full list", async () => {
+    const T = tax();
+    const fetchMock = server({
+      get: { "/bookmarks": inTurn([D, C, B, A], [T, D, C, B, A]) },
+      post: () => response(201, T),
+    });
+    await renderList();
+    await searchFor("read");
+
+    await create(TAX_URL, "Tax forms");
+
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=read", "/bookmarks"]);
+    expect(titles()).toEqual(["Tax forms", ...ALL]);
+    expect(searchbox()).toHaveValue("");
+    expect(clearSearchButton()).not.toBeInTheDocument();
+    expect(resultStatus()).toBeEmptyDOMElement();
+    advance(1000);
+    expect(getUrls(fetchMock)).toHaveLength(3);
+  });
+
+  it("AC56: with search, tag and Favorites only on, a matching bookmark with the tag keeps search and tag", async () => {
+    const R = tips(["work"]);
+    const fetchMock = server({
+      get: { "/bookmarks?tag=work&search=read": inTurn([C], [R, C]) },
+      post: () => response(201, R),
+    });
+    await renderList();
+    await searchFor("read");
+    fireEvent.click(tagButton("100% Rust", "work"));
+    await flush();
+    fireEvent.click(favoritesOnly());
+    await flush();
+    expect(getUrls(fetchMock).at(-1)).toBe("/bookmarks?tag=work&favorite=true&search=read");
+
+    await create(TIPS_URL, "Reading tips", "work");
+
+    expect(getUrls(fetchMock)).toEqual([
+      "/bookmarks",
+      "/bookmarks?search=read",
+      "/bookmarks?tag=work&search=read",
+      "/bookmarks?tag=work&favorite=true&search=read",
+      "/bookmarks?tag=work&search=read",
+    ]);
+    expect(favoritesOnly()).toHaveAttribute("aria-pressed", "false");
+    expect(tagStatus()).toHaveTextContent("Tag: work");
+    expect(searchbox()).toHaveValue("read");
+    expect(titles()).toEqual(["Reading tips", "100% Rust"]);
+  });
+
+  it("AC57: with search and tag on, a bookmark matching neither clears both and reloads the full list", async () => {
+    const T = tax(["home"]);
+    const fetchMock = server({
+      get: { "/bookmarks": inTurn([D, C, B, A], [T, D, C, B, A]) },
+      post: () => response(201, T),
+    });
+    await renderList();
+    await searchFor("read");
+    fireEvent.click(tagButton("100% Rust", "work"));
+    await flush();
+
+    await create(TAX_URL, "Tax forms", "home");
+
+    expect(getUrls(fetchMock)).toEqual([
+      "/bookmarks",
+      "/bookmarks?search=read",
+      "/bookmarks?tag=work&search=read",
+      "/bookmarks",
+    ]);
+    expect(searchbox()).toHaveValue("");
+    expect(clearSearchButton()).not.toBeInTheDocument();
+    expect(screen.queryByText(/Tag:/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Clear filter" })).not.toBeInTheDocument();
+    expect(titles()).toEqual(["Tax forms", ...ALL]);
+  });
+
+  it("D22: with search and tag on, a matching bookmark without the tag keeps the search and clears the tag", async () => {
+    const R = tips();
+    const fetchMock = server({
+      get: { "/bookmarks?search=read": inTurn([D, C], [R, D, C]) },
+      post: () => response(201, R),
+    });
+    await renderList();
+    await searchFor("read");
+    fireEvent.click(tagButton("100% Rust", "work"));
+    await flush();
+
+    await create(TIPS_URL, "Reading tips");
+
+    expect(getUrls(fetchMock).at(-1)).toBe("/bookmarks?search=read");
+    expect(getUrls(fetchMock)).toHaveLength(4);
+    expect(searchbox()).toHaveValue("read");
+    expect(tagStatus()).toBeEmptyDOMElement();
+    expect(titles()).toEqual(["Reading tips", "Weekend reading list", "100% Rust"]);
+  });
+
+  it("D25: a create while the pause is pending cancels it and uses the current input for D22", async () => {
+    const T = tax();
+    const fetchMock = server({
+      get: { "/bookmarks?search=tax": () => response(200, [T]) },
+      post: () => response(201, T),
+    });
+    await renderList();
+    await searchFor("read");
+
+    type("tax");
+    advance(100);
+    await create(TAX_URL, "Tax forms");
+
+    // Refetched at once, before the pause would have ended: `tax` matches, so it stays, and it differs
+    // from the shown `read` list.
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=read", "/bookmarks?search=tax"]);
+    advance(1000);
+    await flush();
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=read", "/bookmarks?search=tax"]);
+    expect(searchbox()).toHaveValue("tax");
+    expect(titles()).toEqual(["Tax forms"]);
+    expect(resultStatus()).toHaveTextContent("1 result for “tax”");
+  });
+
+  it("D25: the cancelled pause does not retry a failed refetch after a create", async () => {
+    // If the create did not cancel the pending `tax` debounce, it would fire after the failed refetch and
+    // resend `tax` (D24 retries a failed load), giving two requests.
+    const T = tax();
+    const fetchMock = server({
+      get: { "/bookmarks?search=tax": () => Promise.reject(new Error("Network down")) },
+      post: () => response(201, T),
+    });
+    await renderList();
+    await searchFor("read");
+
+    type("tax");
+    advance(100);
+    await create(TAX_URL, "Tax forms");
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load bookmarks: Network down");
+    advance(1000);
+    await flush();
+
+    expect(getUrls(fetchMock).filter((u) => u === "/bookmarks?search=tax")).toHaveLength(1);
+  });
+
+  it("D25: a pending query that the new bookmark doesn't match is cleared, and the pause sends nothing", async () => {
+    const T = tax();
+    const fetchMock = server({
+      get: { "/bookmarks": inTurn([D, C, B, A], [T, D, C, B, A]) },
+      post: () => response(201, T),
+    });
+    await renderList();
+    await searchFor("read");
+
+    type("rust");
+    await create(TAX_URL, "Tax forms");
+    advance(1000);
+    await flush();
+
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=read", "/bookmarks"]);
+    expect(searchbox()).toHaveValue("");
+    expect(titles()).toEqual(["Tax forms", ...ALL]);
+  });
+
+  it("D26: the match is checked on the bookmark the server returned, not on the typed title", async () => {
+    // The server's title matches `read`; the typed one doesn't.
+    const returned = bookmark(9, "Reading tips", [], { url: TAX_URL });
+    const fetchMock = server({ post: () => response(201, returned) });
+    await renderList();
+    await searchFor("read");
+
+    await create(TAX_URL, "Tax forms");
+
+    expect(searchbox()).toHaveValue("read");
+    expect(clearSearchButton()).toBeInTheDocument();
+    expect(titles()).toEqual(["Reading tips", "Weekend reading list", "100% Rust"]);
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=read"]);
+  });
+
+  it("D22: a create while the search list is still loading refetches with the cleared search", async () => {
+    const T = tax();
+    const fetchMock = server({
+      get: {
+        "/bookmarks": inTurn([D, C, B, A], [T, D, C, B, A]),
+        "/bookmarks?search=read": () => new Promise(() => {}),
+      },
+      post: () => response(201, T),
+    });
+    await renderList();
+    await searchFor("read");
+    expect(screen.getByText("Loading bookmarks…")).toBeInTheDocument();
+
+    await create(TAX_URL, "Tax forms");
+
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=read", "/bookmarks"]);
+    expect(searchbox()).toHaveValue("");
+    expect(titles()).toEqual(["Tax forms", ...ALL]);
+  });
+
+  it("D22: a matching create after the search failed refetches with the search", async () => {
+    const R = tips();
+    const fetchMock = server({
+      get: {
+        "/bookmarks?search=read": (() => {
+          let call = 0;
+          return () => (++call === 1 ? Promise.reject(new Error("Network down")) : response(200, [R, D, C]));
+        })(),
+      },
+      post: () => response(201, R),
+    });
+    await renderList();
+    await searchFor("read");
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load bookmarks: Network down");
+
+    await create(TIPS_URL, "Reading tips");
+
+    expect(getUrls(fetchMock)).toEqual(["/bookmarks", "/bookmarks?search=read", "/bookmarks?search=read"]);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(searchbox()).toHaveValue("read");
+    expect(titles()).toEqual(["Reading tips", "Weekend reading list", "100% Rust"]);
   });
 });

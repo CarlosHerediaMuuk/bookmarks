@@ -44,7 +44,7 @@ export function ui(page: Page) {
      */
     count: savedHeading.locator("xpath=following-sibling::*[1]"),
     /** The "Tag: <tag>" indicator; empty when no filter is active. */
-    filterStatus: page.getByRole("status"),
+    filterStatus: page.getByRole("status", { name: "Tag filter" }),
     clearFilter: page.getByRole("button", { name: "Clear filter" }),
     tagButton: (tag: string) => page.getByRole("button", { name: `Filter by tag ${tag}`, exact: true }),
     /** The tag buttons on one bookmark, in display order. */

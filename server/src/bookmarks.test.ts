@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import { createApp } from "./app.js";
 import { openDb } from "./db.js";
+import { listQuerySchema } from "./bookmarks.js";
+import type { Bookmark } from "../../contracts/types.js";
 
 let db: ReturnType<typeof openDb>;
 let app: ReturnType<typeof createApp>;
@@ -830,5 +832,418 @@ describe("GET /bookmarks?favorite=", () => {
     const res = await get(`?favorite=true&tag=${encodeURIComponent("work' OR 1=1 --")}`);
     expect(res.status).toBe(200);
     expect(res.body).toEqual([]);
+  });
+});
+
+/**
+ * The spec's search fixture (specs/search.md, "API fixture"): A to D created oldest to newest via
+ * POST, then D marked as a favorite via PATCH. Returns the created bookmarks, D with favorite: true.
+ */
+async function createSearchFixture() {
+  const post = async (url: string, title: string, tags: string[]) => {
+    const res = await create({ url, title, tags });
+    expect(res.status).toBe(201);
+    return res.body as Bookmark;
+  };
+  const a = await post("https://react.dev/learn", "React hooks guide", ["frontend"]);
+  const b = await post("https://cooking.example.com/pasta", "Pasta recipes", ["Recipes", "home"]);
+  const c = await post("https://example.org/rust_book", "100% Rust", ["work", "reading"]);
+  const d0 = await post("https://blog.example.net/weekend", "Weekend reading list", ["Reading"]);
+  const starred = await request(app).patch(`/bookmarks/${d0.id}`).send({ favorite: true });
+  expect(starred.status).toBe(200);
+  const d = starred.body as Bookmark;
+  return { a, b, c, d };
+}
+
+describe("GET /bookmarks?search= (validation)", () => {
+  const get = (query: string) => request(app).get(`/bookmarks${query}`);
+  const search = (value: string) => get(`?search=${encodeURIComponent(value)}`);
+  let fixture: Awaited<ReturnType<typeof createSearchFixture>>;
+
+  beforeEach(async () => {
+    fixture = await createSearchFixture();
+  });
+
+  it("AC1: no search returns [D, C, B, A] with all tags and a strict-boolean favorite", async () => {
+    const { a, b, c, d } = fixture;
+    const res = await get("");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([d, c, b, a]);
+    expect(res.body.map((x: Bookmark) => [x.title, x.tags, x.favorite])).toEqual([
+      ["Weekend reading list", ["Reading"], true],
+      ["100% Rust", ["work", "reading"], false],
+      ["Pasta recipes", ["Recipes", "home"], false],
+      ["React hooks guide", ["frontend"], false],
+    ]);
+    for (const x of res.body as Bookmark[]) expect(typeof x.favorite).toBe("boolean");
+  });
+
+  it.each(["?search=", "?search=%20%20%20", "?search=%09%0A%20"])(
+    "AC9: %s (blank) returns 200 and the same body as no search",
+    async (query) => {
+      const all = await get("");
+      const res = await get(query);
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual(all.body);
+      expect(res.body.map((x: Bookmark) => x.id)).toEqual([fixture.d.id, fixture.c.id, fixture.b.id, fixture.a.id]);
+    },
+  );
+
+  it("AC19: 200 code points is accepted, also when surrounded by spaces", async () => {
+    const value = "a".repeat(200);
+    expect((await search(value)).status).toBe(200);
+    expect((await search(`   ${value}   `)).status).toBe(200);
+  });
+
+  it("AC19: 201 code points is 400 with the ValidationError shape and fields.search", async () => {
+    const res = await search("a".repeat(201));
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({
+      error: { message: expect.any(String), fields: { search: expect.stringMatching(/.+/) } },
+    });
+    expect(res.body.error.fields.search).toBe("Search must be at most 200 characters");
+  });
+
+  it("AC19: counts code points, not UTF-16 units (200 emoji pass, 201 fail)", async () => {
+    expect("🎉".repeat(200).length).toBe(400);
+    expect((await search("🎉".repeat(200))).status).toBe(200);
+    expect((await search(` ${"🎉".repeat(200)} `)).status).toBe(200);
+    const res = await search("🎉".repeat(201));
+    expect(res.status).toBe(400);
+    expect(res.body.error.fields).toEqual({ search: expect.stringMatching(/.+/) });
+  });
+
+  it.each(["?search=a&search=b", "?search[x]=a", "?search[]=a", "?search=a&search="])(
+    "AC20: %s is 400 with fields.search",
+    async (query) => {
+      const res = await get(query);
+      expect(res.status).toBe(400);
+      expect(res.body).toEqual({
+        error: { message: expect.any(String), fields: { search: "Search for one text at a time" } },
+      });
+    },
+  );
+
+  it("AC21: a bad search and a bad favorite are reported together", async () => {
+    const res = await get("?search=a&search=b&favorite=false");
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({
+      error: {
+        message: expect.any(String),
+        fields: { search: expect.stringMatching(/.+/), favorite: expect.stringMatching(/.+/) },
+      },
+    });
+  });
+
+  it("AC21: a bad search, favorite and tag are all reported together", async () => {
+    const res = await get("?search=a&search=b&favorite=false&tag=a&tag=b");
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({
+      error: {
+        message: "Validation failed",
+        fields: {
+          search: "Search for one text at a time",
+          favorite: "Use favorite=true to show only favorites",
+          tag: "Filter by one tag at a time",
+        },
+      },
+    });
+  });
+
+  it("AC21: an over-long search and a bad tag are reported together", async () => {
+    const res = await get(`?search=${"a".repeat(201)}&tag[x]=a`);
+    expect(res.status).toBe(400);
+    expect(Object.keys(res.body.error.fields).sort()).toEqual(["search", "tag"]);
+  });
+});
+
+describe("listQuerySchema search terms", () => {
+  const terms = (search?: unknown) => listQuerySchema.parse(search === undefined ? {} : { search }).terms;
+
+  it("AC1, AC9: no search, empty or whitespace-only gives no terms", () => {
+    expect(terms()).toEqual([]);
+    expect(terms("")).toEqual([]);
+    expect(terms("   ")).toEqual([]);
+    expect(terms("\t\n ")).toEqual([]);
+  });
+
+  it("D19: trims and splits on runs of whitespace, without case folding or escaping", () => {
+    expect(terms("  React  ")).toEqual(["React"]);
+    expect(terms("pasta   home")).toEqual(["pasta", "home"]);
+    expect(terms("pasta\thome\n100%")).toEqual(["pasta", "home", "100%"]);
+    // Non-ASCII whitespace (no-break space, ideographic space) also separates terms.
+    expect(terms("pasta\u00A0home\u3000x")).toEqual(["pasta", "home", "x"]);
+    expect(terms("Café _ \\ %")).toEqual(["Café", "_", "\\", "%"]);
+  });
+
+  it("D19: drops exact duplicate terms", () => {
+    expect(terms("work work")).toEqual(["work"]);
+    expect(terms("work Work")).toEqual(["work", "Work"]);
+  });
+
+  it("leaves tag and favorite parsing unchanged", () => {
+    expect(listQuerySchema.parse({})).toEqual({ tag: undefined, favorite: false, terms: [] });
+    expect(listQuerySchema.parse({ tag: " work ", favorite: "true", search: "a b" })).toEqual({
+      tag: "work",
+      favorite: true,
+      terms: ["a", "b"],
+    });
+  });
+});
+
+describe("GET /bookmarks?search= (matching)", () => {
+  const get = (query: string) => request(app).get(`/bookmarks${query}`);
+  const search = (value: string, extra = "") => get(`?search=${encodeURIComponent(value)}${extra}`);
+  const ids = (body: Bookmark[]) => body.map((x) => x.id);
+  let fixture: Awaited<ReturnType<typeof createSearchFixture>>;
+
+  beforeEach(async () => {
+    fixture = await createSearchFixture();
+  });
+
+  it("AC2: `react` returns exactly [A] with its tags and favorite", async () => {
+    const res = await search("react");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([fixture.a]);
+    expect(res.body[0].tags).toEqual(["frontend"]);
+    expect(res.body[0].favorite).toBe(false);
+  });
+
+  it.each(["REACT", "ReAcT"])("AC3: `%s` matches regardless of ASCII case -> [A]", async (value) => {
+    const res = await search(value);
+    expect(res.status).toBe(200);
+    expect(ids(res.body)).toEqual([fixture.a.id]);
+  });
+
+  it("AC4: `ecip` matches inside a word of the title -> [B]", async () => {
+    const res = await search("ecip");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([fixture.b]);
+    expect(res.body[0].tags).toEqual(["Recipes", "home"]);
+  });
+
+  it("AC5: `frontend` matches only A's tag -> [A]", async () => {
+    const res = await search("frontend");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([fixture.a]);
+  });
+
+  it("AC6: `cooking` matches only B's url -> [B]", async () => {
+    const res = await search("cooking");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([fixture.b]);
+  });
+
+  it("AC7: `read` matches tag substrings and titles -> [D, C], with all of C's tags", async () => {
+    const res = await search("read");
+    expect(res.status).toBe(200);
+    expect(ids(res.body)).toEqual([fixture.d.id, fixture.c.id]);
+    expect(res.body).toEqual([fixture.d, fixture.c]);
+    expect(res.body[1].tags).toEqual(["work", "reading"]);
+    expect(res.body.map((x: Bookmark) => x.favorite)).toEqual([true, false]);
+  });
+
+  it("AC8: surrounding spaces are ignored -> [A]", async () => {
+    const res = await search("  react  ");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([fixture.a]);
+  });
+
+  it.each(["pasta home", "pasta   home"])("AC10: `%s` matches terms in different fields -> [B]", async (value) => {
+    const res = await search(value);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([fixture.b]);
+  });
+
+  it("AC10: `pasta work` (every term must match) -> []", async () => {
+    const res = await search("pasta work");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([]);
+  });
+
+  it("AC10: a term never spans two tags; `work read` matches C, `workread` does not; `work work` equals `work`", async () => {
+    expect(ids((await search("work read")).body)).toEqual([fixture.c.id]);
+    const joined = await search("workread");
+    expect(joined.status).toBe(200);
+    expect(joined.body).toEqual([]);
+    const once = await search("work");
+    const twice = await search("work work");
+    expect(twice.status).toBe(200);
+    expect(twice.body).toEqual(once.body);
+    expect(ids(once.body)).toEqual([fixture.c.id]);
+  });
+
+  it("AC10: a term never spans the title and the url", async () => {
+    // A's title ends in "guide" and its url starts with "https"; "guidehttps" is in neither.
+    const res = await search("guidehttps");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([]);
+  });
+
+  it("AC11: `nope` -> []", async () => {
+    const res = await search("nope");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([]);
+  });
+
+  it.each(["%", "100%"])("AC12: `%s` is literal -> [C]", async (value) => {
+    const res = await search(value);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([fixture.c]);
+  });
+
+  it("AC13: `_` is literal -> [C] (rust_book), and `r_st` -> []", async () => {
+    const underscore = await search("_");
+    expect(underscore.status).toBe(200);
+    expect(underscore.body).toEqual([fixture.c]);
+    const wildcard = await search("r_st");
+    expect(wildcard.status).toBe(200);
+    expect(wildcard.body).toEqual([]);
+  });
+
+  it.each(["\\", "'", '"', "*", "[a]", ".*", "'; DROP TABLE bookmarks; --"])(
+    "AC14: `%s` is literal text -> 200 [] and the table is intact",
+    async (value) => {
+      const res = await search(value);
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual([]);
+      const all = await get("");
+      expect(all.status).toBe(200);
+      expect(ids(all.body)).toEqual([fixture.d.id, fixture.c.id, fixture.b.id, fixture.a.id]);
+    },
+  );
+
+  it.each([
+    ["\\", "Back\\slash notes"],
+    ["'", "Don't panic"],
+  ])("AC14: `%s` matches only a bookmark that contains it", async (value, title) => {
+    const created = await create({ url: "https://example.com/special", title });
+    expect(created.status).toBe(201);
+    const res = await search(value);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([created.body]);
+  });
+
+  it("AC14: `\\%` and `\\_` match only those literal pairs", async () => {
+    for (const value of ["\\%", "\\_"]) {
+      const res = await search(value);
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual([]);
+    }
+    const created = await create({ url: "https://example.com/esc", title: "a\\%b and c\\_d" });
+    for (const value of ["\\%", "\\_"]) {
+      const res = await search(value);
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual([created.body]);
+    }
+  });
+
+  it("AC16: `read` + tag=work -> [C]", async () => {
+    const res = await search("read", "&tag=work");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([fixture.c]);
+    expect(res.body[0].tags).toEqual(["work", "reading"]);
+  });
+
+  it("AC17: `read` + favorite=true -> [D]", async () => {
+    const res = await search("read", "&favorite=true");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([fixture.d]);
+    expect(res.body[0].favorite).toBe(true);
+  });
+
+  it("AC18: `read` + tag=reading + favorite=true -> [D], in any parameter order", async () => {
+    const res = await search("read", "&tag=reading&favorite=true");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([fixture.d]);
+    const reordered = await get(`?favorite=true&tag=reading&search=${encodeURIComponent("read")}`);
+    expect(reordered.status).toBe(200);
+    expect(reordered.body).toEqual([fixture.d]);
+  });
+
+  it("AC18: `read` + tag=work + favorite=true -> []", async () => {
+    const res = await get(`?tag=work&search=${encodeURIComponent("read")}&favorite=true`);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([]);
+  });
+
+  it("AC23: `https` matches the full stored url -> [D, C, B, A]", async () => {
+    const res = await search("https");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([fixture.d, fixture.c, fixture.b, fixture.a]);
+  });
+});
+
+describe("GET /bookmarks?search= (special characters, AC15)", () => {
+  const search = (value: string) => request(app).get(`/bookmarks?search=${encodeURIComponent(value)}`);
+  let byTitle: Record<string, Bookmark>;
+
+  beforeEach(async () => {
+    byTitle = {};
+    const titles = ["C++ tips", "Q&A notes", "50/50 split", "Café 🎉 notes"];
+    for (const [i, title] of titles.entries()) {
+      const res = await create({ url: `https://example.com/${i + 1}`, title });
+      expect(res.status).toBe(201);
+      byTitle[title] = res.body;
+    }
+  });
+
+  it.each([
+    ["c++", "C++ tips"],
+    ["q&a", "Q&A notes"],
+    ["50/50", "50/50 split"],
+    ["café", "Café 🎉 notes"],
+    ["CAFé", "Café 🎉 notes"],
+    ["🎉", "Café 🎉 notes"],
+  ])("AC15: `%s` -> exactly %s", async (value, title) => {
+    const res = await search(value);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([byTitle[title]]);
+  });
+
+  it("AC15, D2: non-ASCII case is significant, `CAFÉ` -> []", async () => {
+    const res = await search("CAFÉ");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([]);
+  });
+
+  it("AC15: accents are significant, `cafe` -> []", async () => {
+    const res = await search("cafe");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([]);
+  });
+});
+
+describe("GET /bookmarks?search= (special characters only in tags, AC12 to AC14)", () => {
+  const search = (value: string) => request(app).get(`/bookmarks?search=${encodeURIComponent(value)}`);
+
+  it.each(["_", "%", "\\"])("`%s` in a tag matches only the bookmark with that tag", async (value) => {
+    const tagged = await create({
+      url: "https://example.com/t",
+      title: "Tagged",
+      tags: ["snake_case", "50%off", "back\\slash"],
+    });
+    expect(tagged.status).toBe(201);
+    const plain = await create({ url: "https://example.com/p", title: "Plain", tags: ["plain"] });
+    expect(plain.status).toBe(201);
+    const res = await search(value);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([tagged.body]);
+  });
+
+  it.each([
+    ["_", "snake_case"],
+    ["%", "50%off"],
+    ["\\", "back\\slash"],
+  ])("`%s` matches only the bookmark tagged %s, one special character per bookmark", async (value, tag) => {
+    const byTag: Record<string, Bookmark> = {};
+    for (const [i, t] of ["snake_case", "50%off", "back\\slash"].entries()) {
+      const res = await create({ url: `https://example.com/t${i}`, title: `Tagged ${i}`, tags: [t] });
+      expect(res.status).toBe(201);
+      byTag[t] = res.body;
+    }
+    const res = await search(value);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual([byTag[tag]]);
   });
 });

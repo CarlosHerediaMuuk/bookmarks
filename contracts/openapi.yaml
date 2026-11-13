@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: Bookmarks API
-  version: 0.4.0
+  version: 0.5.0
   description: >
     One shared bookmarks list (no users or login).
     0.3.0 adds bookmark tags (specs/bookmark-tags.md): `Bookmark.tags`,
@@ -18,6 +18,14 @@ info:
     (`favorite=false`, `TRUE`, ` true`, a repeated `favorite`,
     `favorite[x]=true`); only `favorite=true` and an empty or absent value are
     accepted.
+    0.5.0 adds search (specs/search.md): the optional `search` query
+    parameter on `GET /bookmarks`, which combines with `tag` and `favorite`
+    using AND, and the `search` key in `ValidationError.fields`. No other
+    endpoint, schema or response changes. Requests without `search` (or with
+    an empty or whitespace-only `search`) behave exactly as in 0.4.0.
+    Not breaking for existing clients; the only behaviour change is for
+    requests that already sent a `search` parameter, which 0.4.0 ignored:
+    it now filters, and a repeated, bracketed or over-long `search` is a 400.
 paths:
   /health:
     get:
@@ -37,16 +45,19 @@ paths:
           description: Database is unreachable
   /bookmarks:
     get:
-      summary: List bookmarks, optionally filtered by one tag and/or favorites only
+      summary: List bookmarks, optionally filtered by one tag, favorites only, and/or a search
       description: >
         Returns every bookmark, newest first (createdAt descending, ties broken
-        by id descending). No pagination. With `tag`, returns only the
-        bookmarks that have that tag, in the same order. With `favorite=true`,
-        returns only favorites, in the same order. With both, returns only
-        the bookmarks that are favorites AND have the tag. Each bookmark always
-        includes all of its tags (not just the matching one) and its
-        `favorite` state. Filters never change the order; favorites are not
-        sorted first.
+        by id descending). No pagination and no cap on results. With `tag`,
+        returns only the bookmarks that have that tag, in the same order. With
+        `favorite=true`, returns only favorites, in the same order. With
+        `search`, returns only the bookmarks that match the search, in the
+        same order. All given filters combine with AND (e.g. `tag` +
+        `favorite=true` + `search` returns only favorites that have the tag
+        AND match the search); parameter order does not matter. Each bookmark
+        always includes all of its tags (not just a matching one) and its
+        `favorite` state. Filters never change the order: favorites are not
+        sorted first and there is no relevance ranking.
       parameters:
         - name: tag
           in: query
@@ -75,12 +86,61 @@ paths:
             ` true`, a repeated `favorite`, `favorite[x]=true`) is a 400 with
             `fields.favorite`, matched exactly (no trimming or case folding).
             There is no filter for "not favorites".
-            Combines with `tag` using AND; parameter order does not matter.
+            Combines with `tag` and `search` using AND; parameter order does
+            not matter.
           allowEmptyValue: true
           schema:
             type: string
             enum: ["true", ""]
           example: "true"
+        - name: search
+          in: query
+          required: false
+          description: >
+            Return only bookmarks that match this text.
+            Normalization: the value is trimmed (JavaScript `String.prototype.trim`
+            whitespace). If it is missing, empty, or whitespace-only after
+            trimming, no search is applied and the response is exactly the
+            same as without the parameter.
+            Length: after trimming it must be at most 200 characters
+            (SEARCH_MAX_LENGTH in contracts/types.ts), counted
+            in Unicode code points (an emoji counts as 1); leading and trailing
+            whitespace does not count. Longer is a 400 with `fields.search`.
+            Terms: the trimmed value is split on runs of whitespace into terms
+            (`pasta   home` is the same as `pasta home`; a repeated term changes
+            nothing). A bookmark matches when EVERY term matches it, in any
+            order; different terms may match different fields.
+            Term match: a term matches a bookmark when it is a substring of its
+            `title`, OR of its full stored `url` (including the scheme and
+            `www.`, no normalization), OR of at least one of its tags. A term
+            must lie within one field value: it never matches across the title
+            and url, or across two tags. Substring means anywhere, including
+            inside a word (`ecip` matches "Pasta recipes"); unlike `tag`, tags
+            are matched by substring, not exactly.
+            Case: matching ignores case for ASCII letters only (consistent with
+            `tag`); folding of non-ASCII letters is not guaranteed, and accents
+            are significant (`cafe` does not match `café`).
+            Literal: every character is matched literally. There are no
+            wildcards, operators, quoted phrases, or regular expressions;
+            `%`, `_`, `\`, `*`, `?`, `[`, `]`, `.`, `^`, `$`, `'`, `"`, `;` and
+            `-` match only themselves (`%` alone matches only bookmarks that
+            contain a percent sign; it must never match everything or error).
+            Encoding: clients must percent-encode the value
+            (`encodeURIComponent`), because `#`, `&`, `+`, `=`, `/`, `?`, `%`
+            and spaces are searchable characters (`c++` must not arrive as
+            `c  `).
+            At most one `search` parameter is allowed and it must be a plain
+            string: a repeated `search` or `search[x]=a` is a 400 with
+            `fields.search`.
+            Combines with `tag` and `favorite` using AND.
+          allowEmptyValue: true
+          schema:
+            type: string
+            description: Max 200 Unicode code points after trimming (SEARCH_MAX_LENGTH)
+          examples:
+            oneTerm: { value: react }
+            twoTerms: { value: pasta home }
+            literalPercent: { value: "100%", summary: "Sent as ?search=100%25" }
       responses:
         "200":
           description: >
@@ -96,8 +156,13 @@ paths:
             A query parameter is invalid. `tag` was given more than once or not
             as a plain string (e.g. `?tag=a&tag=b` or `?tag[x]=a`):
             `fields.tag` says why. `favorite` is not `true` or empty, or not a
-            single plain string: `fields.favorite` says why. If both are
-            invalid, both keys are set.
+            single plain string: `fields.favorite` says why. `search` was given
+            more than once, not as a plain string (e.g. `?search=a&search=b` or
+            `?search[x]=a`), or is longer than 200 code points after trimming:
+            `fields.search` says why. Every invalid parameter gets its own key,
+            so e.g. an invalid `search` and an invalid `favorite` set both
+            `fields.search` and `fields.favorite`. Nothing is returned but the
+            error.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ValidationError" }
@@ -112,6 +177,16 @@ paths:
                     error:
                       message: Validation failed
                       fields: { favorite: "Use favorite=true to show only favorites" }
+                searchTooLong:
+                  value:
+                    error:
+                      message: Validation failed
+                      fields: { search: "Search must be at most 200 characters" }
+                searchNotSingle:
+                  value:
+                    error:
+                      message: Validation failed
+                      fields: { search: "Search for one text at a time" }
     post:
       summary: Create a bookmark
       requestBody:
@@ -326,8 +401,8 @@ components:
                 Error message per invalid field; empty if not field-specific.
                 Keys used: `url`, `title`, `tags` (POST /bookmarks); `id`
                 (DELETE and PATCH /bookmarks/{id}); `favorite` (PATCH
-                /bookmarks/{id} body, GET /bookmarks query); `tag`
-                (GET /bookmarks query).
+                /bookmarks/{id} body, GET /bookmarks query); `tag` and
+                `search` (GET /bookmarks query).
                 Messages are human-readable and may be shown to users as-is.
               additionalProperties: { type: string }
               example: { url: "URL must start with http:// or https://" }

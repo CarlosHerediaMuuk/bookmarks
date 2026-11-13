@@ -67,6 +67,56 @@ function writePreFavoritesDb() {
   old.close();
 }
 
+// A database file as it looked before the search feature (v0.4.0), in an equivalent v0.4.0
+// schema written with raw SQL (not openDb), with bookmarks, tags in position order and one
+// favorite. Real v0.4.0 files got `favorite` via ALTER TABLE ADD COLUMN rather than in
+// CREATE TABLE; the resulting columns are the same.
+function writePreSearchDb() {
+  const old = new Database(file);
+  old.exec(`
+    CREATE TABLE bookmarks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      url TEXT NOT NULL,
+      title TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      favorite INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE bookmark_tags (
+      bookmark_id INTEGER NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
+      position INTEGER NOT NULL,
+      tag TEXT NOT NULL,
+      PRIMARY KEY (bookmark_id, position)
+    );
+    CREATE UNIQUE INDEX bookmark_tags_bookmark_tag
+      ON bookmark_tags (bookmark_id, tag COLLATE NOCASE);
+    CREATE INDEX bookmark_tags_tag
+      ON bookmark_tags (tag COLLATE NOCASE);
+  `);
+  const insert = old.prepare("INSERT INTO bookmarks (url, title, created_at, favorite) VALUES (?, ?, ?, ?)");
+  const { lastInsertRowid: a } = insert.run("https://a.example/notes", "Old notes on testing", "2026-01-01T00:00:00.000Z", 0);
+  const { lastInsertRowid: b } = insert.run("https://b.example/recipes", "Pasta recipes", "2026-01-02T00:00:00.000Z", 0);
+  const { lastInsertRowid: c } = insert.run("https://c.example/list", "Testing reading list", "2026-01-03T00:00:00.000Z", 1);
+  const insertTag = old.prepare("INSERT INTO bookmark_tags (bookmark_id, position, tag) VALUES (?, ?, ?)");
+  insertTag.run(a, 0, "work");
+  insertTag.run(a, 1, "Reading");
+  insertTag.run(b, 0, "home");
+  insertTag.run(c, 0, "later");
+  insertTag.run(c, 1, "work");
+  old.close();
+}
+
+// Tables, columns and indexes, for comparing a schema before and after openDb.
+function schemaOf(db: Database.Database) {
+  return {
+    objects: db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").all(),
+    columns: db
+      .prepare(
+        "SELECT m.name AS tbl, p.* FROM sqlite_master m, pragma_table_info(m.name) p WHERE m.type = 'table' ORDER BY m.name, p.cid",
+      )
+      .all(),
+  };
+}
+
 type ColumnInfo = { name: string; type: string; notnull: number; dflt_value: string | null };
 
 function favoriteColumn(db: Database.Database) {
@@ -168,6 +218,54 @@ describe("openDb on a pre-favorites database file (AC2)", () => {
       { title: "A", favorite: 1 },
       { title: "B", favorite: 0 },
     ]);
+    db.close();
+  });
+});
+
+describe("openDb on a pre-search database file (AC22)", () => {
+  type Listed = { title: string; tags: string[]; favorite: unknown; createdAt: string };
+  const summary = (body: Listed[]) => body.map((b) => [b.title, b.tags, b.favorite, b.createdAt]);
+
+  it("starts up without a schema change and searches the existing bookmarks", async () => {
+    writePreSearchDb();
+    const before = new Database(file, { readonly: true });
+    const schemaBefore = schemaOf(before);
+    before.close();
+
+    let db!: Database.Database;
+    expect(() => {
+      db = openDb(file);
+    }).not.toThrow();
+    expect(schemaOf(db)).toEqual(schemaBefore);
+    const app = createApp(db);
+
+    // A word from existing titles: matching old bookmarks, newest first, all tags, strict booleans.
+    const word = await request(app).get(`/bookmarks?search=${encodeURIComponent("testing")}`);
+    expect(word.status).toBe(200);
+    expect(summary(word.body)).toEqual([
+      ["Testing reading list", ["later", "work"], true, "2026-01-03T00:00:00.000Z"],
+      ["Old notes on testing", ["work", "Reading"], false, "2026-01-01T00:00:00.000Z"],
+    ]);
+    for (const b of word.body) expect(typeof b.favorite).toBe("boolean");
+
+    // A tag substring (`read` in the tag `Reading`) and a title substring both match.
+    const tag = await request(app).get(`/bookmarks?search=${encodeURIComponent("read")}`);
+    expect(tag.status).toBe(200);
+    expect(summary(tag.body)).toEqual([
+      ["Testing reading list", ["later", "work"], true, "2026-01-03T00:00:00.000Z"],
+      ["Old notes on testing", ["work", "Reading"], false, "2026-01-01T00:00:00.000Z"],
+    ]);
+
+    // Combined with favorite=true: only the favorite.
+    const fav = await request(app).get(`/bookmarks?search=${encodeURIComponent("testing")}&favorite=true`);
+    expect(fav.status).toBe(200);
+    expect(summary(fav.body)).toEqual([["Testing reading list", ["later", "work"], true, "2026-01-03T00:00:00.000Z"]]);
+
+    // Without a search the old list is unchanged.
+    const all = await request(app).get("/bookmarks");
+    expect(all.body.map((b: Listed) => b.title)).toEqual(["Testing reading list", "Pasta recipes", "Old notes on testing"]);
+
+    expect(schemaOf(db)).toEqual(schemaBefore);
     db.close();
   });
 });

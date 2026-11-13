@@ -4,12 +4,12 @@ TypeScript monorepo (npm workspaces):
 
 - `server/` — Express API backed by SQLite (`better-sqlite3`):
   - `GET /health`
-  - `GET /bookmarks`, optionally filtered with `?tag=<tag>` and/or `?favorite=true`
+  - `GET /bookmarks`, optionally filtered with `?tag=<tag>`, `?favorite=true` and/or `?search=<words>` (trimmed, up to 200 characters; every word must match the title, URL or a tag; combines with `tag` and `favorite`)
   - `POST /bookmarks` (url, title, optional tags)
   - `PATCH /bookmarks/{id}` (mark or unmark a favorite)
   - `DELETE /bookmarks/{id}`
-- `web/` — React + Vite app: server health, a form to save bookmarks with tags, and the saved list with tag filters, favorite stars and a "Favorites only" view
-- `contracts/` — `openapi.yaml` (v0.4.0) and the shared TypeScript types
+- `web/` — React + Vite app: server health, a form to save bookmarks with tags, and the saved list with a search box, tag filters, favorite stars and a "Favorites only" view
+- `contracts/` — `openapi.yaml` (v0.5.0) and the shared TypeScript types
 - `specs/`, `tasks/` — feature specs and task briefs (see `CLAUDE.md`)
 - `tests/e2e/` — Playwright end-to-end tests
 

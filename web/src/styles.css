@@ -457,6 +457,54 @@ a:focus-visible {
   color: var(--surface);
 }
 
+.search {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+  font-size: 0.875rem;
+}
+
+.search input {
+  font: inherit;
+  color: inherit;
+  flex: 1;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
+}
+
+.search input::placeholder {
+  color: var(--muted);
+  opacity: 0.7;
+}
+
+.search input:focus {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.search .button-link {
+  flex-shrink: 0;
+}
+
+/* Search result status: always mounted (AC44), so it takes no space while empty. */
+.search-status {
+  margin: 0;
+  font-size: 0.875rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.search-status:not(:empty) {
+  margin-bottom: 12px;
+}
+
 .filter-indicator {
   display: flex;
   flex-wrap: wrap;

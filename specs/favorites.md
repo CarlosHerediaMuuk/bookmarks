@@ -1,6 +1,6 @@
 # Favorite bookmarks
 
-Status: Approved. Contract and tasks written (contracts/openapi.yaml v0.4.0, tasks/007–012).
+Status: Implemented (contract v0.4.0, tasks 007–012).
 Related contract: contracts/openapi.yaml v0.4.0 (`PATCH /bookmarks/{id}` to mark and unmark a favorite, `GET /bookmarks?favorite=true` for the favorites-only view, combined with the optional `tag`; `POST /bookmarks` and `DELETE /bookmarks/{id}` are also involved).
 
 The user's request was "define a feature for favorites bookmarks". Apart from the four questions

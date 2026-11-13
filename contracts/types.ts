@@ -1,4 +1,4 @@
-// Shared types for contracts/openapi.yaml (v0.4.0). Keep the two in sync.
+// Shared types for contracts/openapi.yaml (v0.5.0). Keep the two in sync.
 
 export type Bookmark = {
   id: number;
@@ -50,6 +50,17 @@ export type ListBookmarksQuery = {
    * brackets) is a 400 with fields.favorite. Matched exactly, no trimming.
    */
   favorite?: typeof FAVORITE_FILTER_VALUE | "";
+  /**
+   * Added in v0.5.0. Trimmed; absent, empty or whitespace-only means no search
+   * (same response as v0.4.0). At most SEARCH_MAX_LENGTH code points after
+   * trimming, else 400 with fields.search; a repeated or bracketed `search` is
+   * also a 400. Split on runs of whitespace into terms; a bookmark matches when
+   * every term is a substring of its title, its full stored url, or one of its
+   * tags (a term never spans two fields or two tags). ASCII-only case folding;
+   * every character is literal (no wildcards: `%`, `_`, `\` match themselves).
+   * Percent-encode it (encodeURIComponent).
+   */
+  search?: string;
 };
 
 export type ValidationError = {
@@ -57,7 +68,8 @@ export type ValidationError = {
     message: string;
     /**
      * Keys: url, title, tags (POST /bookmarks); id (DELETE and PATCH
-     * /bookmarks/{id}); favorite (PATCH body, GET query); tag (GET query).
+     * /bookmarks/{id}); favorite (PATCH body, GET query); tag and search
+     * (GET query).
      */
     fields: Partial<Record<string, string>>;
   };
@@ -72,3 +84,9 @@ export const TAG_MAX_LENGTH = 30;
 export const TAG_SEPARATOR = ",";
 /** The only value of the GET /bookmarks `favorite` query parameter that filters. */
 export const FAVORITE_FILTER_VALUE = "true";
+/**
+ * Max characters (Unicode code points) of the GET /bookmarks `search` query
+ * parameter, after trimming. The server rejects longer values (400,
+ * fields.search); the UI uses it as the search input's maxLength.
+ */
+export const SEARCH_MAX_LENGTH = 200;

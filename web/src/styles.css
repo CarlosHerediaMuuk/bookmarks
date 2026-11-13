@@ -545,6 +545,7 @@ a:focus-visible {
 .empty {
   text-align: center;
   padding: 32px 0 20px;
+  overflow-wrap: anywhere;
 }
 
 /* Small screens */

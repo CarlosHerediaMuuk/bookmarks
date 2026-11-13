@@ -158,37 +158,33 @@ test.describe("search bar: extra user-facing behaviour", () => {
     await expect(s.box).toBeFocused();
   });
 
-  // BUG (layout, AC31 empty state with a long query): the search empty state "No bookmarks match “<q>”." is a
-  // plain <p> inside `.empty`, which has no `overflow-wrap` (unlike `.search-status` and
-  // `.filter-indicator strong`, which use `overflow-wrap: anywhere`). A query with no spaces, up to the 200
-  // allowed characters (e.g. a pasted long URL), cannot wrap, and its min-content width stretches the whole
-  // "Saved" card: measured with 200 `x`, the card grows to ~1680px and the search input to ~1536px, at a 320px
-  // viewport and at 1280px alike. The page then scrolls sideways (scrollWidth 1697 at 320px) and the search box
-  // and "Clear search" end up partly off screen. Expected: the text wraps and the page never scrolls sideways.
-  test.fail(
-    "AC31, AC40: at 320px a 200-character query with no spaces wraps in the status and empty state, without sideways page scroll",
-    async ({ page }) => {
-      await page.setViewportSize({ width: 320, height: 640 });
-      await createSearchFixture(page.request);
-      await open(page, ALL);
-      const s = sui(page);
-      const q = "x".repeat(200);
+  // Guards that a long unbreakable query wraps in the status and empty state instead of stretching the card.
+  test("AC31, AC40: at 320px and 1280px a 200-character query with no spaces wraps in the status and empty state, without sideways page scroll", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 640 });
+    await createSearchFixture(page.request);
+    await open(page, ALL);
+    const s = sui(page);
+    const q = "x".repeat(200);
 
-      await searchFor(page, q);
-      await expect(s.status).toHaveText(`No results for “${q}”`);
-      await expect(s.noMatch(q)).toBeVisible();
+    await searchFor(page, q);
+    await expect(s.status).toHaveText(`No results for “${q}”`);
+    await expect(s.noMatch(q)).toBeVisible();
 
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 640 });
       const overflow = await page.evaluate(
         () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
       );
-      expect(overflow, "page scrolls sideways by this many px").toBeLessThanOrEqual(0);
+      expect(overflow, `page scrolls sideways at ${width}px by this many px`).toBeLessThanOrEqual(0);
       const empty = (await s.noMatch(q).boundingBox())!;
-      expect(empty.x + empty.width, "right edge of the empty-state text").toBeLessThanOrEqual(320);
+      expect(empty.x + empty.width, `right edge of the empty-state text at ${width}px`).toBeLessThanOrEqual(width);
       await s.box.scrollIntoViewIfNeeded();
       await expect(s.box).toBeInViewport({ ratio: 1 });
       await expect(s.clear).toBeInViewport({ ratio: 1 });
-    },
-  );
+    }
+  });
 
   // ---------- Keyboard only ----------
 

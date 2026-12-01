@@ -5,3 +5,4 @@ dist
 test-results/
 playwright-report/
 reports/results/
+reports/evidence/

@@ -11,7 +11,10 @@ Input: an approved spec in /specs (Open questions must be empty).
 3. Write one task file per unit of work in /tasks, numbered, using the
    format in tasks/TEMPLATE.md. Each task has exactly one owner
    (backend-dev, frontend-dev, or test-designer for test tasks)
-   and lists the ACs it covers.
+   and lists the ACs it covers. Each feature's test-designer task is
+   numbered last and names the dev tasks it waits for in "Do:"; it is
+   the build pass. The plan pass needs no task file: test-designer runs
+   it as soon as your contract is done.
 
 Only write to /contracts and /tasks. Prefer extending existing
 endpoints over adding new ones. Flag breaking changes at the top of your reply.

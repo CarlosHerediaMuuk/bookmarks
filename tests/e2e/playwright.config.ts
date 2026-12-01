@@ -34,12 +34,21 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   forbidOnly: !!process.env.CI,
-  reporter: "list",
-  // Outside the repo so failure artifacts (traces) are never committed; kept after the run.
-  outputDir: join(tmpdir(), "bookmarks-playwright-results"),
+  // Paths are absolute so they don't depend on this file's folder. failure-reporter reads
+  // reports/results/*.json and test-results/ from the repo root; both are gitignored.
+  // The HTML report never opens itself: on a failed local run it would serve and block.
+  reporter: [
+    ["list"],
+    ["html", { open: "never", outputFolder: join(repoRoot, "playwright-report") }],
+    ["json", { outputFile: join(repoRoot, "reports/results/playwright.json") }],
+  ],
+  retries: 0,
+  // Traces and screenshots of failed tests; gitignored, kept after the run.
+  outputDir: join(repoRoot, "test-results"),
   use: {
     baseURL: WEB_URL,
     trace: "retain-on-failure",
+    screenshot: "only-on-failure",
   },
   projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"] } }],
   webServer: [

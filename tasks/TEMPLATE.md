@@ -1,5 +1,5 @@
 # <number>-<slug>
-Owner: backend-dev | frontend-dev | tester
+Owner: backend-dev | frontend-dev | test-designer
 Inputs: specs/<feature>.md, contracts/openapi.yaml (<endpoints>)
 Covers: AC1, AC3
 Do: <what to build, where>

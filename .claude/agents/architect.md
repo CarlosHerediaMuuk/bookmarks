@@ -10,7 +10,7 @@ Input: an approved spec in /specs (Open questions must be empty).
 2. Update contracts/types.ts to match.
 3. Write one task file per unit of work in /tasks, numbered, using the
    format in tasks/TEMPLATE.md. Each task has exactly one owner
-   (backend-dev, frontend-dev, or tester for end-to-end test tasks)
+   (backend-dev, frontend-dev, or test-designer for test tasks)
    and lists the ACs it covers.
 
 Only write to /contracts and /tasks. Prefer extending existing

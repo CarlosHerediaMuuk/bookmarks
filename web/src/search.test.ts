@@ -82,6 +82,15 @@ describe("matchesSearch (D26: the server's search rules)", () => {
     expect(matchesSearch(bm("No underscore"), "_")).toBe(false);
   });
 
+  // Expected failure: real defect, see tasks/019-bug-web-match-search-url-fragment.md
+  it.fails("R1: matches a term against the #fragment of the full stored url (AC23 / AC54, D21)", () => {
+    const withFragment = bm("Docs", "https://example.com/page#Install-Guide");
+    expect(matchesSearch(withFragment, "install-guide")).toBe(true);
+    expect(matchesSearch(withFragment, "#install")).toBe(true);
+    expect(matchesSearch(withFragment, "page#install")).toBe(true);
+    expect(matchesSearch(withFragment, "nomatch")).toBe(false);
+  });
+
   it("does not match `é` against `e`, in either direction", () => {
     // The url has no `e` or `é`, so only the title is compared.
     const url = "https://cv.org/1";

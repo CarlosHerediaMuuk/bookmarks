@@ -160,11 +160,6 @@ jobs:
           fs.appendFileSync(env.GITHUB_STEP_SUMMARY, md);
           NODE
 
-      - name: Controlled quality gate failure
-        run: |
-          echo "::error::Intentional quality gate failure"
-          exit 1
-
   e2e:
     needs: checks
     runs-on: ubuntu-latest
